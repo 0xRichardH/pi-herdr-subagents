@@ -2081,7 +2081,30 @@ describe("tool registration", () => {
     }
   });
 
-  it("applies the deny list inside a child subagent process", () => {
+  it("blocks every spawning tool and spawn command in a child when nesting is off", () => {
+    const behavior = (subagentsModule as any).__test__.config.behavior;
+    const previous = behavior.allowNestedSpawning;
+    behavior.allowNestedSpawning = false;
+    process.env.PI_SUBAGENT_ID = "child-test";
+    try {
+      const { api, registeredTools, registeredCommands } = createMockExtensionApi();
+      (subagentsModule as any).default(api);
+      for (const name of ["subagent", "subagent_interrupt", "subagents_list", "subagent_resume"]) {
+        assert.equal(registeredTools.some((tool) => tool.name === name), false, name);
+      }
+      for (const name of ["iterate", "subagent", "plan", "subagent-settings"]) {
+        assert.equal(registeredCommands.some((command) => command.name === name), false, name);
+      }
+    } finally {
+      behavior.allowNestedSpawning = previous;
+      delete process.env.PI_SUBAGENT_ID;
+    }
+  });
+
+  it("applies the deny list inside a child subagent process when nesting is allowed", () => {
+    const behavior = (subagentsModule as any).__test__.config.behavior;
+    const previous = behavior.allowNestedSpawning;
+    behavior.allowNestedSpawning = true;
     process.env.PI_SUBAGENT_ID = "child-test";
     process.env.PI_DENY_TOOLS = "subagent,subagent_interrupt";
     try {
@@ -2091,9 +2114,16 @@ describe("tool registration", () => {
       assert.equal(registeredTools.some((tool) => tool.name === "subagent_interrupt"), false);
       assert.equal(registeredTools.some((tool) => tool.name === "subagents_list"), true);
     } finally {
+      behavior.allowNestedSpawning = previous;
       delete process.env.PI_SUBAGENT_ID;
       delete process.env.PI_DENY_TOOLS;
     }
+  });
+
+  it("registers /subagent-settings in a parent process", () => {
+    const { api, registeredCommands } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    assert.equal(registeredCommands.some((command) => command.name === "subagent-settings"), true);
   });
 
   it("defaults resumed subagents to auto-exit and non-interactive tracking", () => {

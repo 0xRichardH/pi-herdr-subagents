@@ -115,7 +115,7 @@ Subagent tabs and panes are created without stealing keyboard focus. Launch comm
 
 ### Extensions
 
-**Subagents** — 4 main-session tools + 3 commands, plus 1 subagent-only tool:
+**Subagents** — 4 main-session tools + 4 commands, plus 1 subagent-only tool:
 
 | Tool                 | Description                                                                                 |
 | -------------------- | ------------------------------------------------------------------------------------------- |
@@ -129,6 +129,7 @@ Subagent tabs and panes are created without stealing keyboard focus. Launch comm
 | `/plan`                    | Start a full planning workflow       |
 | `/iterate`                 | Fork into a subagent for quick fixes |
 | `/subagent <agent> <task>` | Spawn a named agent directly         |
+| `/subagent-settings`       | Set the concurrency limit and nested spawning (see [Configuration](#configuration)) |
 
 ### Bundled Agents
 
@@ -178,7 +179,7 @@ result. A temporarily missing transcript does not block completion.
 5. Main agent processes result     → continues with new context
 ```
 
-Multiple subagents run concurrently — each steers its result back independently as it finishes. The live widget above the input tracks every agent still in flight:
+Multiple subagents run concurrently — each steers its result back independently as it finishes. With `behavior.maxConcurrent` set, spawns beyond the limit are queued (the tool returns "queued" instead of "started") and start automatically, first in first out, as running subagents finish. The live widget above the input tracks every agent still in flight, plus any queued ones (`· N queued`):
 
 ```
 ╭─ Subagents ──────────────────── 1 active · 2 open ─╮
@@ -241,7 +242,9 @@ cp config.json.example config.json
   },
   "behavior": {
     "closeOnDone": true,
-    "separateChildSessions": false
+    "separateChildSessions": false,
+    "maxConcurrent": null,
+    "allowNestedSpawning": true
   }
 }
 ```
@@ -267,6 +270,12 @@ The copyable example is model-neutral, so it works without requiring credentials
 `behavior.closeOnDone` sets the default for what happens to a subagent's pane after its result is delivered. `true` closes the pane as before. `false` leaves the pane and its pi session open so you can continue the conversation in place. A subagent can override the default per call with `subagent_done({ close: false })` or `subagent_done({ close: true })`. The parent is told the pane stayed open so it can send a follow-up there instead of calling `subagent_resume`.
 
 `behavior.separateChildSessions` defaults to `false`. Set it to `true` to save new Pi child sessions in `subagents/` inside the workspace's Pi session directory. This keeps standalone, lineage-only, and forked child sessions out of Pi's default resume picker. Existing session files stay where they are.
+
+`behavior.maxConcurrent` caps how many subagents run at once. `null` (the default) means unlimited. A positive integer turns on queueing: `subagent` and `subagent_resume` calls beyond the limit return "queued" and start automatically, first in first out, as running subagents finish; queued results are still delivered as steer messages. Panes kept open after delivery (`closeOnDone: false`) don't count. The limit applies per Pi process, so with nested spawning off it caps the whole tree.
+
+`behavior.allowNestedSpawning` defaults to `true`: subagents can spawn further subagents, controlled per agent with `spawning` and `deny-tools` (see [Tool Access Control](#tool-access-control)). Set it to `false` to stop every subagent from spawning: children launched by Pi then don't get `subagent`, `subagent_interrupt`, `subagents_list` or `subagent_resume` (nor `/plan`, `/iterate` and `/subagent`), whatever their frontmatter says. It applies to subagents started after the change. Non-Pi harness CLIs never load this extension, so it doesn't affect them.
+
+Change both at runtime with `/subagent-settings`. With no arguments it opens a menu; it also accepts `show`, `max-concurrent <n|off>` and `nested-spawning <on|off>`. Changes are validated, saved to `config.json` (created from `config.json.example` if missing), and take effect immediately; raising the limit starts queued subagents right away. It refuses to save while any other part of `config.json` is invalid, and shows the validation error.
 
 `config.json` is gitignored so local overrides don't get committed.
 
@@ -519,7 +528,7 @@ subagent({ name: "Scout", agent: "scout", interactive: true, task: "..." });
 
 ## Tool Access Control
 
-By default, every sub-agent can spawn further sub-agents. Control this with frontmatter:
+By default, every sub-agent can spawn further sub-agents. Control this per agent with frontmatter, or turn it off for all of them with `behavior.allowNestedSpawning: false` (see [Configuration](#configuration)):
 
 ### `spawning: false`
 
