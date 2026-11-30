@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
-import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Box, Text, truncateToWidth, visibleWidth, type AutocompleteItem } from "@earendil-works/pi-tui";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -43,7 +43,21 @@ import {
   combineSubagentIdentity,
 } from "./harness/index.ts";
 import { resolveModelDefault, type ModelConfig } from "./model-config.ts";
-import { loadSubagentConfigSafely } from "./config.ts";
+import {
+  getSubagentConfigPath,
+  loadSubagentConfigSafely,
+  updateSubagentConfig,
+  type BehaviorConfig,
+} from "./config.ts";
+import {
+  clearQueue,
+  createLaunchQueueState,
+  enqueue,
+  releaseSlot,
+  takeStartable,
+  tryReserveDirectSlot,
+  type LaunchQueueState,
+} from "./launch-queue.ts";
 import {
   piDenyToolsAssignment,
   type PiToolPolicy,
@@ -518,6 +532,23 @@ function getArtifactDir(sessionDir: string, sessionId: string): string {
 const { config, error: configLoadError } = loadSubagentConfigSafely();
 let configWarningShown = false;
 
+/** True in a child subagent process whose config forbids further spawning. */
+function isNestedSpawningBlocked(): boolean {
+  return Boolean(process.env.PI_SUBAGENT_ID) && !config.behavior.allowNestedSpawning;
+}
+
+/**
+ * Parent-side enforcement: deny every spawning tool to children unless nested
+ * spawning is allowed. Carried via PI_DENY_TOOLS and the saved tool policy, so
+ * it holds even if the child loads a differently configured extension copy.
+ */
+function applyNestedSpawnPolicy(denySet: Set<string>): Set<string> {
+  if (!config.behavior.allowNestedSpawning) {
+    for (const tool of SPAWNING_TOOLS) denySet.add(tool);
+  }
+  return denySet;
+}
+
 function resolveResultPresentation(
   result: Pick<
     SubagentResult,
@@ -606,6 +637,39 @@ interface RunningSubagent {
   interactive: boolean;
   /** Parent-resolved model/thinking selection and provenance. */
   runtimePlan: ResolvedRuntimePlan | undefined;
+  /** Set for subagent_resume launches: the summary only covers newer entries. */
+  resumeBaseline?: { sessionPath: string; entryCountBefore: number };
+}
+
+/**
+ * Everything needed to start a subagent, resolved up front from the tool
+ * call's context. Holds only plain values (no ctx references) so a queued
+ * launch stays valid across /reload and session replacement.
+ */
+interface PreparedLaunch {
+  kind: "spawn" | "resume";
+  id: string;
+  name: string;
+  task: string;
+  agent?: string;
+  cwd: string;
+  command: string;
+  scriptPath: string;
+  preamble?: string;
+  sessionFile: string;
+  cli?: string;
+  sentinelFile?: string;
+  activityFile?: string;
+  hasActivitySnapshots: boolean;
+  interactive: boolean;
+  runtimePlan?: ResolvedRuntimePlan;
+  /** Resume launches only: session whose new entries form the summary. */
+  resumeSessionPath?: string;
+}
+
+interface QueuedLaunch {
+  prepared: PreparedLaunch;
+  enqueuedAt: number;
 }
 
 interface SubagentRuntime {
@@ -614,6 +678,9 @@ interface SubagentRuntime {
   latestCtx?: ExtensionContext;
   modelCatalog?: string;
   agentCatalog?: string;
+  launchQueue?: LaunchQueueState<QueuedLaunch>;
+  /** Installed by the newest module instance so pre-reload watchers drain with current config. */
+  pumpLaunchQueue?: () => void;
 }
 
 function createSubagentRuntime(): SubagentRuntime {
@@ -625,6 +692,8 @@ const runtime: SubagentRuntime =
   (globalThis as any)[RUNTIME_KEY] ??
   ((globalThis as any)[RUNTIME_KEY] = createSubagentRuntime());
 const runningSubagents = runtime.runningSubagents;
+const launchQueue: LaunchQueueState<QueuedLaunch> =
+  (runtime.launchQueue ??= createLaunchQueueState<QueuedLaunch>());
 
 export function shouldPreserveSubagentsOnShutdown(reason: unknown): boolean {
   return reason === "reload";
@@ -633,9 +702,12 @@ export function shouldPreserveSubagentsOnShutdown(reason: unknown): boolean {
 export function cleanupSubagentsForShutdown(
   reason: unknown,
   agents: Map<string, Pick<RunningSubagent, "abortController" | "lifecycle">>,
+  queue?: LaunchQueueState<unknown>,
 ): void {
   if (shouldPreserveSubagentsOnShutdown(reason)) return;
 
+  // Queued launches never started; drop them with the session.
+  if (queue) clearQueue(queue);
   for (const agent of agents.values()) {
     if (agent.lifecycle) {
       agent.lifecycle = markDelivery(agent.lifecycle, "suppressed");
@@ -761,7 +833,11 @@ function formatLifecycleWidgetLabel(
   return " starting… ";
 }
 
-function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): string[] {
+function renderSubagentWidgetLines(
+  agents: RunningSubagent[],
+  width: number,
+  queued: ReadonlyArray<Pick<QueuedLaunch, "enqueuedAt"> & { prepared: Pick<PreparedLaunch, "name" | "agent"> }> = [],
+): string[] {
   const now = Date.now();
   const rendered = agents.map((agent) => ({ agent, projection: projectLifecycle(ensureLifecycle(agent), now) }));
   const activeCount = rendered.filter(({ projection }) =>
@@ -771,9 +847,11 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
     projection.kind === "blocked"
   ).length;
   const openCount = agents.length - activeCount;
-  const info = activeCount > 0
-    ? openCount > 0 ? `${activeCount} active · ${openCount} open` : `${activeCount} active`
-    : `${openCount} open`;
+  const infoParts: string[] = [];
+  if (activeCount > 0) infoParts.push(`${activeCount} active`);
+  if (openCount > 0 || (activeCount === 0 && queued.length === 0)) infoParts.push(`${openCount} open`);
+  if (queued.length > 0) infoParts.push(`${queued.length} queued`);
+  const info = infoParts.join(" · ");
   const accent = activeCount > 0 ? ACTIVE_ACCENT : OPEN_ACCENT;
 
   const lines: string[] = [borderTop("Subagents", info, width, accent)];
@@ -794,6 +872,13 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
     lines.push(borderLine(left, right, width, accent));
   }
 
+  queued.forEach((item, index) => {
+    const waited = formatElapsedMMSS(item.enqueuedAt, now);
+    const agentTag = item.prepared.agent ? ` (${item.prepared.agent})` : "";
+    const left = ` ${waited}  ${item.prepared.name}${agentTag} `;
+    lines.push(borderLine(left, ` queued #${index + 1} `, width, accent));
+  });
+
   lines.push(borderBottom(width, accent));
   return lines;
 }
@@ -810,7 +895,7 @@ function updateWidget() {
     return;
   }
 
-  if (runningSubagents.size === 0) {
+  if (runningSubagents.size === 0 && launchQueue.items.length === 0) {
     latestCtx.ui.setWidget("subagent-status", undefined);
     if (widgetInterval) {
       clearInterval(widgetInterval);
@@ -826,7 +911,7 @@ function updateWidget() {
       return {
         invalidate() {},
         render(width: number) {
-          return renderSubagentWidgetLines(Array.from(runningSubagents.values()), width);
+          return renderSubagentWidgetLines(Array.from(runningSubagents.values()), width, launchQueue.items);
         },
       };
     },
@@ -1097,6 +1182,20 @@ export const __test__ = {
   resolveResumeLaunchBehavior,
   runningSubagents,
   formatElapsed,
+  launchQueue,
+  prepareResumeLaunch,
+  startPreparedLaunch,
+  scheduleLaunch,
+  pumpLaunchQueue,
+  applyNestedSpawnPolicy,
+  isNestedSpawningBlocked,
+  parseMaxConcurrentInput,
+  parseOnOff,
+  subagentSettingsCompletions,
+  runSubagentSettingsCommand,
+  describeSubagentSettings,
+  concurrencyGuideline,
+  config,
 };
 
 function startWidgetRefresh() {
@@ -1108,25 +1207,41 @@ function startWidgetRefresh() {
   (globalThis as any)[WIDGET_INTERVAL_KEY] = widgetInterval;
 }
 
-async function launchSubagent(
+interface LaunchContext {
+  sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string };
+  cwd: string;
+  model?: { provider: string; id: string };
+  modelRegistry: {
+    find(provider: string, modelId: string): any;
+    getAvailable?: () => any[];
+    getAll?: () => any[];
+    hasConfiguredAuth?: (model: any) => boolean;
+  };
+}
+
+function safeLaunchName(name: string, fallback: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, "")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "") || fallback;
+}
+
+/**
+ * Resolve everything a spawn needs from the tool call's context: runtime plan,
+ * session paths, seeded session, deny set, harness command, and tool policy.
+ * Synchronous and ctx-free in its result, so the launch can be queued.
+ */
+function prepareSubagentLaunch(
   params: typeof SubagentParams.static,
-  ctx: {
-    sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string };
-    cwd: string;
-    model?: { provider: string; id: string };
-    modelRegistry: {
-      find(provider: string, modelId: string): any;
-      getAvailable?: () => any[];
-      getAll?: () => any[];
-      hasConfiguredAuth?: (model: any) => boolean;
-    };
-  },
+  ctx: LaunchContext,
   parentThinking: ThinkingLevel,
-): Promise<RunningSubagent> {
-  const startTime = Date.now();
+  // An agent name with no definition intentionally falls back to a plain spawn without a role.
+  agentDefs: AgentDefaults | null = params.agent ? loadAgentDefaults(params.agent) : null,
+): PreparedLaunch {
   const id = Math.random().toString(16).slice(2, 10);
 
-  const agentDefs = params.agent ? loadAgentDefaults(params.agent) : null;
   if (!ctx.model) throw new Error("Subagent launch requires a resolved parent model");
   const runtimePlan = resolveRuntimePlan(
     { model: params.model, thinking: params.thinking },
@@ -1196,7 +1311,7 @@ async function launchSubagent(
   const summaryInstruction = effectiveAutoExit
     ? "Your FINAL assistant message should summarize what you accomplished."
     : "Your FINAL assistant message (before calling subagent_done or before the user exits) should summarize what you accomplished.";
-  const denySet = childDeniedTools(resolveDenyTools(agentDefs));
+  const denySet = applyNestedSpawnPolicy(childDeniedTools(resolveDenyTools(agentDefs)));
   // Agent role first, then the caller's systemPrompt appended — never one
   // silently dropping or replacing the other.
   const identity = combineSubagentIdentity(agentDefs?.body, params.systemPrompt);
@@ -1235,45 +1350,364 @@ async function launchSubagent(
 
   if (built.piToolPolicy) writePiToolPolicy(subagentSessionFile, built.piToolPolicy);
 
-  const launchScriptName = `${(params.name || "subagent")
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, "")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
-  const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
+  const launchScriptName = `${safeLaunchName(params.name || "subagent", "subagent")}-${id}.sh`;
 
-  const surface = await launchSubagentTerminal({
-    name: params.name,
-    task: params.task,
-    cwd: targetCwdForSession,
-    layout: resolveSubagentLayout(),
-    command: built.command,
-    scriptPath: launchScriptFile,
-    preamble: built.launchScriptPreamble?.join("\n"),
-  });
-
-  const running: RunningSubagent = {
+  return {
+    kind: "spawn",
     id,
     name: params.name,
     task: params.task,
     agent: params.agent,
-    surface,
-    startTime,
+    cwd: targetCwdForSession,
+    command: built.command,
+    scriptPath: join(artifactDir, "subagent-scripts", launchScriptName),
+    preamble: built.launchScriptPreamble?.join("\n"),
     sessionFile: built.sessionFile ?? subagentSessionFile,
-    launchScriptFile,
     cli: built.cli,
     sentinelFile: built.sentinelFile,
+    activityFile: driver.hasActivitySnapshots ? activityFile : undefined,
+    hasActivitySnapshots: Boolean(driver.hasActivitySnapshots),
     interactive: effectiveInteractive,
     runtimePlan,
-    activityFile: driver.hasActivitySnapshots ? activityFile : undefined,
-    lifecycle: !driver.hasActivitySnapshots
-      ? markProcessRunning(createLifecycle(startTime), Date.now())
-      : createLifecycle(startTime),
+  };
+}
+
+/** Resolve a subagent_resume launch. See prepareSubagentLaunch. */
+function prepareResumeLaunch(input: {
+  name: string;
+  message?: string;
+  autoExit: boolean;
+  interactive: boolean;
+  sessionPath: string;
+  policy: PiToolPolicy;
+  sessionManager: { getSessionId(): string; getSessionDir(): string };
+  cwd: string;
+}): PreparedLaunch {
+  const { name, message, autoExit, interactive, sessionPath, policy } = input;
+  const id = Math.random().toString(16).slice(2, 10);
+
+  const parts = buildPiSessionArgs(sessionPath, SUBAGENTS_DIR, policy.toolAllowlist, shellQuote);
+
+  const artifactDir = getArtifactDir(input.sessionManager.getSessionDir(), input.sessionManager.getSessionId());
+  const activityFile = getSubagentActivityFile(artifactDir, id);
+  mkdirSync(dirname(activityFile), { recursive: true });
+
+  if (message) {
+    const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const resumeMsgFile = join(
+      artifactDir,
+      "subagent-resume",
+      `${safeLaunchName(name, "resume")}-${msgTimestamp}.md`,
+    );
+    mkdirSync(dirname(resumeMsgFile), { recursive: true });
+    writeFileSync(resumeMsgFile, message, "utf8");
+    parts.push(shellQuote(`@${resumeMsgFile}`));
+  }
+
+  // Build env prefix — propagate PI_CODING_AGENT_DIR for config isolation
+  const resumeEnvParts: string[] = [];
+  if (process.env.PI_CODING_AGENT_DIR) {
+    resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellQuote(process.env.PI_CODING_AGENT_DIR)}`);
+  }
+  resumeEnvParts.push(
+    piDenyToolsAssignment(applyNestedSpawnPolicy(childDeniedTools(policy.denyTools)), shellQuote),
+  );
+  resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellQuote(name)}`);
+  if (policy.agent) {
+    // Restores the self-spawn guard and the child's role label.
+    resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellQuote(policy.agent)}`);
+  }
+  resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellQuote(sessionPath)}`);
+  resumeEnvParts.push(`PI_SUBAGENT_ID=${shellQuote(id)}`);
+  resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellQuote(activityFile)}`);
+  if (autoExit) {
+    resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
+  }
+  const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
+
+  return {
+    kind: "resume",
+    id,
+    name,
+    task: message ?? "resumed session",
+    agent: policy.agent,
+    cwd: input.cwd,
+    command: `${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`,
+    scriptPath: join(
+      artifactDir,
+      "subagent-scripts",
+      `${safeLaunchName(name, "resume")}-resume-${Date.now()}.sh`,
+    ),
+    sessionFile: sessionPath,
+    activityFile,
+    hasActivitySnapshots: true,
+    interactive,
+    resumeSessionPath: sessionPath,
+  };
+}
+
+/**
+ * Open the pane for a prepared launch and register it as running. The slot
+ * reservation is handed over to the running entry in one synchronous step,
+ * so the concurrency count never double-counts or drops the launch.
+ */
+async function startPreparedLaunch(
+  prepared: PreparedLaunch,
+  releaseReservation: () => void = () => {},
+): Promise<RunningSubagent> {
+  // Count resume baseline entries before the child can append anything.
+  const resumeBaseline = prepared.resumeSessionPath
+    ? {
+        sessionPath: prepared.resumeSessionPath,
+        entryCountBefore: getNewEntries(prepared.resumeSessionPath, 0).length,
+      }
+    : undefined;
+  const startTime = Date.now();
+
+  const surface = await launchSubagentTerminal({
+    name: prepared.name,
+    task: prepared.task,
+    cwd: prepared.cwd,
+    layout: resolveSubagentLayout(),
+    command: prepared.command,
+    scriptPath: prepared.scriptPath,
+    preamble: prepared.preamble,
+  });
+
+  const running: RunningSubagent = {
+    id: prepared.id,
+    name: prepared.name,
+    task: prepared.task,
+    agent: prepared.agent,
+    surface,
+    startTime,
+    sessionFile: prepared.sessionFile,
+    launchScriptFile: prepared.scriptPath,
+    cli: prepared.cli,
+    sentinelFile: prepared.sentinelFile,
+    interactive: prepared.interactive,
+    runtimePlan: prepared.runtimePlan,
+    activityFile: prepared.activityFile,
+    lifecycle: prepared.hasActivitySnapshots
+      ? createLifecycle(startTime)
+      : markProcessRunning(createLifecycle(startTime), Date.now()),
+    ...(resumeBaseline ? { resumeBaseline } : {}),
   };
 
-  runningSubagents.set(id, running);
+  releaseReservation();
+  runningSubagents.set(running.id, running);
   return running;
+}
+
+/** Idempotent release for a slot already reserved in launchQueue. */
+function holdReservation(): () => void {
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    releaseSlot(launchQueue);
+  };
+}
+
+function drainLaunchQueue(): void {
+  (runtime.pumpLaunchQueue ?? pumpLaunchQueue)();
+}
+
+/** Start queued launches while the concurrency limit has room. */
+function pumpLaunchQueue(): void {
+  const startable = takeStartable(launchQueue, config.behavior.maxConcurrent, runningSubagents.size);
+  if (startable.length === 0) return;
+  for (const item of startable) {
+    const release = holdReservation();
+    startPreparedLaunch(item.prepared, release)
+      .then((running) => attachWatcher(running, runtime.pi))
+      .catch((error) => reportQueuedStartFailure(item.prepared, error))
+      .finally(() => {
+        release();
+        drainLaunchQueue();
+      });
+  }
+  updateWidget();
+}
+runtime.pumpLaunchQueue = pumpLaunchQueue;
+
+type ScheduledLaunch =
+  | { status: "started"; running: RunningSubagent }
+  | { status: "queued"; position: number; limit: number | null };
+
+/** Start now if a slot is free and nothing is waiting; otherwise queue (FIFO). */
+async function scheduleLaunch(prepared: PreparedLaunch, api: ExtensionAPI): Promise<ScheduledLaunch> {
+  const limit = config.behavior.maxConcurrent;
+  if (!tryReserveDirectSlot(launchQueue, limit, runningSubagents.size)) {
+    const position = enqueue(launchQueue, { prepared, enqueuedAt: Date.now() });
+    startWidgetRefresh();
+    updateWidget();
+    return { status: "queued", position, limit };
+  }
+  const release = holdReservation();
+  try {
+    const running = await startPreparedLaunch(prepared, release);
+    attachWatcher(running, api);
+    return { status: "started", running };
+  } finally {
+    release();
+    drainLaunchQueue();
+  }
+}
+
+function attachWatcher(running: RunningSubagent, api: ExtensionAPI | undefined): void {
+  // A separate AbortController for the watcher (the tool's signal completes when we return).
+  const watcherAbort = new AbortController();
+  running.abortController = watcherAbort;
+
+  // Start widget refresh and status supervision when the first agent launches
+  startWidgetRefresh();
+  const statusApi = runtime.pi ?? api;
+  if (statusApi) startStatusRefresh(statusApi);
+
+  // Fire-and-forget: watch in background and deliver the result as a steer.
+  watchSubagent(running, watcherAbort.signal)
+    .then((result) => deliverSubagentResult(running, result, api))
+    .catch((error) => deliverSubagentError(running, error, api));
+}
+
+function releaseRunning(running: RunningSubagent): void {
+  runningSubagents.delete(running.id);
+  updateWidget();
+  drainLaunchQueue();
+}
+
+/** Record the delivery decision and free the slot. Returns whether to send. */
+function claimDelivery(running: RunningSubagent): boolean {
+  if (!shouldDeliverSubagentCompletion(running)) {
+    running.lifecycle = markDelivery(running.lifecycle, "suppressed");
+    releaseRunning(running);
+    return false;
+  }
+  running.lifecycle = markDelivery(running.lifecycle, "delivered");
+  releaseRunning(running);
+  return true;
+}
+
+function resumeSummary(running: RunningSubagent, result: SubagentResult): string {
+  const baseline = running.resumeBaseline!;
+  let entries: ReturnType<typeof getNewEntries> = [];
+  try {
+    entries = getNewEntries(baseline.sessionPath, baseline.entryCountBefore);
+  } catch {}
+  return findLastAssistantMessage(entries) ??
+    (result.errorMessage
+      ? `Subagent error: ${result.errorMessage}`
+      : result.exitCode !== 0
+        ? `Resumed session exited with code ${result.exitCode}`
+        : "Resumed session exited without new output");
+}
+
+function deliverSubagentResult(
+  running: RunningSubagent,
+  result: SubagentResult,
+  api: ExtensionAPI | undefined,
+): void {
+  if (!claimDelivery(running)) return;
+  const completionApi = selectCompletionApi(api, runtime.pi);
+  const agentDetail = running.agent ? { agent: running.agent } : {};
+
+  if (result.ping) {
+    // Subagent is requesting help — steer a ping message with session path for resume
+    const sessionFile = running.resumeBaseline?.sessionPath ?? result.sessionFile;
+    const sessionRef = `\n\nSession: ${sessionFile}\nResume: pi --session ${sessionFile}`;
+    completionApi?.sendMessage(
+      {
+        customType: "subagent_ping",
+        content: `Sub-agent "${result.ping.name}" needs help (${formatElapsed(result.elapsed)}):\n\n${result.ping.message}${sessionRef}`,
+        display: true,
+        details: {
+          name: result.ping.name,
+          message: result.ping.message,
+          ...agentDetail,
+          sessionFile,
+        },
+      },
+      { triggerTurn: true, deliverAs: "steer" },
+    );
+    return;
+  }
+
+  const presented: SubagentResult = running.resumeBaseline
+    ? { ...result, summary: resumeSummary(running, result), sessionFile: running.resumeBaseline.sessionPath }
+    : result;
+  const basePresentation = resolveResultPresentation(presented, running.name);
+  const presentation = running.runtimePlan?.runtimeMismatch
+    ? `${basePresentation}\n\nRuntime warning: ${running.runtimePlan.runtimeMismatch}`
+    : basePresentation;
+
+  completionApi?.sendMessage(
+    {
+      customType: "subagent_result",
+      content: presentation,
+      display: true,
+      details: {
+        name: running.name,
+        task: running.task,
+        ...agentDetail,
+        exitCode: presented.exitCode,
+        elapsed: presented.elapsed,
+        sessionFile: presented.sessionFile,
+        ...(presented.errorMessage ? { errorMessage: presented.errorMessage } : {}),
+        ...(presented.claudeSessionId ? { claudeSessionId: presented.claudeSessionId } : {}),
+        ...(running.runtimePlan ? { runtimePlan: running.runtimePlan } : {}),
+      },
+    },
+    { triggerTurn: true, deliverAs: "steer" },
+  );
+}
+
+function deliverSubagentError(running: RunningSubagent, error: any, api: ExtensionAPI | undefined): void {
+  if (!claimDelivery(running)) return;
+  const message = error?.message ?? String(error);
+  selectCompletionApi(api, runtime.pi)?.sendMessage(
+    {
+      customType: "subagent_result",
+      content: running.resumeBaseline
+        ? `Resume error: ${message}`
+        : `Sub-agent "${running.name}" error: ${message}`,
+      display: true,
+      details: { name: running.name, task: running.task, error: error?.message },
+    },
+    { triggerTurn: true, deliverAs: "steer" },
+  );
+}
+
+/** A queued launch was promised a result; report a failed start as one. */
+function reportQueuedStartFailure(prepared: PreparedLaunch, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  updateWidget();
+  runtime.pi?.sendMessage(
+    {
+      customType: "subagent_result",
+      content: `Queued sub-agent "${prepared.name}" failed to start: ${message}`,
+      display: true,
+      details: {
+        name: prepared.name,
+        task: prepared.task,
+        ...(prepared.agent ? { agent: prepared.agent } : {}),
+        exitCode: 1,
+        error: message,
+      },
+    },
+    { triggerTurn: true, deliverAs: "steer" },
+  );
+}
+
+function queuedLaunchText(name: string, position: number, limit: number | null): string {
+  const running = runningSubagents.size;
+  const limitText = limit == null ? "" : ` (limit ${limit} concurrent, ${running} running)`;
+  return (
+    `Sub-agent "${name}" is queued at position ${position}${limitText}. ` +
+    `It will start automatically when a slot frees up, and its result will be delivered to you ` +
+    `automatically as a steer message when it finishes. Do NOT generate or assume any results. ` +
+    `Until then, move on to other work or tell the user you're waiting.`
+  );
 }
 
 /**
@@ -1434,8 +1868,221 @@ async function watchSubagent(
   }
 }
 
+function renderQueuedResult(name: string, position: unknown, theme: any) {
+  const where = typeof position === "number" ? ` (#${position})` : "";
+  return new Text(
+    theme.fg("accent", "▸") +
+      " " +
+      theme.fg("toolTitle", theme.bold(name)) +
+      theme.fg("dim", ` — queued${where}`),
+    0,
+    0,
+  );
+}
+
+const CONCURRENCY_GUIDELINE_PREFIX = "Concurrency limit:";
+
+function concurrencyGuideline(limit: number): string {
+  return (
+    `${CONCURRENCY_GUIDELINE_PREFIX} at most ${limit} subagent${limit === 1 ? "" : "s"} run at once. ` +
+    "Extra spawns are queued and start automatically when a slot frees; their results are still delivered automatically."
+  );
+}
+
+// ── /subagent-settings ──
+
+interface SettingsCommandContext {
+  hasUI: boolean;
+  ui: {
+    notify(message: string, type?: "info" | "warning" | "error"): void;
+    select(title: string, options: string[]): Promise<string | undefined>;
+    input(title: string, placeholder?: string): Promise<string | undefined>;
+  };
+}
+
+const SETTINGS_USAGE =
+  "Usage: /subagent-settings [show | max-concurrent <n|off> | nested-spawning <on|off>]";
+
+type SettingsKey = "show" | "max-concurrent" | "nested-spawning";
+
+const SETTINGS_KEY_ALIASES: Record<string, SettingsKey> = {
+  show: "show",
+  list: "show",
+  "max-concurrent": "max-concurrent",
+  maxconcurrent: "max-concurrent",
+  max: "max-concurrent",
+  limit: "max-concurrent",
+  concurrency: "max-concurrent",
+  "nested-spawning": "nested-spawning",
+  nestedspawning: "nested-spawning",
+  allownestedspawning: "nested-spawning",
+  nested: "nested-spawning",
+};
+
+/** Parse a max-concurrent value: blank/0/off/unlimited → null, else a positive integer. */
+function parseMaxConcurrentInput(raw: string): { value: number | null } | { error: string } {
+  const value = raw.trim().toLowerCase();
+  if (value === "" || value === "0" || value === "off" || value === "none" || value === "unlimited") {
+    return { value: null };
+  }
+  if (/^\d+$/.test(value)) {
+    const parsed = Number.parseInt(value, 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 1) return { value: parsed };
+  }
+  return { error: `Invalid max concurrent value "${raw.trim()}": use a positive integer, or 0/off for unlimited.` };
+}
+
+function parseOnOff(raw: string): boolean | undefined {
+  const value = raw.trim().toLowerCase();
+  if (["on", "true", "yes", "1", "enable", "enabled", "allow"].includes(value)) return true;
+  if (["off", "false", "no", "0", "disable", "disabled", "deny"].includes(value)) return false;
+  return undefined;
+}
+
+function formatMaxConcurrent(value: number | null): string {
+  return value == null ? "unlimited" : String(value);
+}
+
+function describeSubagentSettings(): string {
+  const queued = launchQueue.items.length;
+  return [
+    `Max concurrent subagents: ${formatMaxConcurrent(config.behavior.maxConcurrent)}` +
+      ` (${runningSubagents.size} running${queued > 0 ? `, ${queued} queued` : ""})`,
+    `Allow subagents to spawn subagents: ${config.behavior.allowNestedSpawning ? "on" : "off"}`,
+    `Config: ${getSubagentConfigPath()}`,
+  ].join("\n");
+}
+
+function subagentSettingsCompletions(prefix: string): AutocompleteItem[] | null {
+  const tokens = prefix.trimStart().split(/\s+/);
+  if (tokens.length <= 1) {
+    const typed = (tokens[0] ?? "").toLowerCase();
+    const items: AutocompleteItem[] = [
+      { value: "show", label: "show", description: "Show current settings" },
+      { value: "max-concurrent ", label: "max-concurrent", description: "Max subagents running at once (n or off)" },
+      { value: "nested-spawning ", label: "nested-spawning", description: "Let subagents spawn subagents (on/off)" },
+    ];
+    const matches = items.filter((item) => item.label.startsWith(typed));
+    return matches.length > 0 ? matches : null;
+  }
+  const key = SETTINGS_KEY_ALIASES[tokens[0].toLowerCase()];
+  const typed = (tokens[1] ?? "").toLowerCase();
+  const values = key === "max-concurrent"
+    ? ["1", "2", "3", "4", "6", "8", "off"]
+    : key === "nested-spawning"
+      ? ["on", "off"]
+      : [];
+  const matches = values
+    .filter((value) => value.startsWith(typed))
+    .map((value) => ({ value: `${key} ${value}`, label: value }));
+  return matches.length > 0 ? matches : null;
+}
+
+function applySubagentSetting(
+  patch: Partial<Pick<BehaviorConfig, "maxConcurrent" | "allowNestedSpawning">>,
+  ctx: SettingsCommandContext,
+): boolean {
+  try {
+    updateSubagentConfig({ behavior: patch }, undefined, config);
+  } catch (error) {
+    ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+    return false;
+  }
+
+  const saved = `Saved to ${getSubagentConfigPath()}.`;
+  if ("maxConcurrent" in patch) {
+    // A raised (or removed) limit may let queued launches start now.
+    drainLaunchQueue();
+    updateWidget();
+    ctx.ui.notify(`Max concurrent subagents: ${formatMaxConcurrent(config.behavior.maxConcurrent)}. ${saved}`, "info");
+  }
+  if ("allowNestedSpawning" in patch) {
+    ctx.ui.notify(
+      `Allow subagents to spawn subagents: ${config.behavior.allowNestedSpawning ? "on" : "off"}. ` +
+        `Applies to subagents started from now on. ${saved}`,
+      "info",
+    );
+  }
+  return true;
+}
+
+async function runSubagentSettingsMenu(ctx: SettingsCommandContext): Promise<void> {
+  for (;;) {
+    const maxLabel = `Max concurrent subagents: ${formatMaxConcurrent(config.behavior.maxConcurrent)}`;
+    const nestedLabel = `Allow subagents to spawn subagents: ${config.behavior.allowNestedSpawning ? "on" : "off"}`;
+    const choice = await ctx.ui.select("Subagent settings", [maxLabel, nestedLabel, "Done"]);
+    if (!choice || choice === "Done") return;
+
+    if (choice === maxLabel) {
+      const input = await ctx.ui.input(
+        "Max concurrent subagents (positive number; blank, 0 or off = unlimited)",
+        formatMaxConcurrent(config.behavior.maxConcurrent),
+      );
+      if (input === undefined) continue;
+      const parsed = parseMaxConcurrentInput(input);
+      if ("error" in parsed) {
+        ctx.ui.notify(parsed.error, "error");
+        continue;
+      }
+      applySubagentSetting({ maxConcurrent: parsed.value }, ctx);
+    } else if (choice === nestedLabel) {
+      applySubagentSetting({ allowNestedSpawning: !config.behavior.allowNestedSpawning }, ctx);
+    }
+  }
+}
+
+async function runSubagentSettingsCommand(args: string, ctx: SettingsCommandContext): Promise<void> {
+  const [rawKey, ...rest] = args.trim().split(/\s+/).filter(Boolean);
+  if (!rawKey) {
+    if (ctx.hasUI) {
+      await runSubagentSettingsMenu(ctx);
+    } else {
+      ctx.ui.notify(describeSubagentSettings(), "info");
+    }
+    return;
+  }
+
+  const key = SETTINGS_KEY_ALIASES[rawKey.toLowerCase()];
+  const value = rest.join(" ");
+  if (key === "show") {
+    ctx.ui.notify(describeSubagentSettings(), "info");
+    return;
+  }
+  if (key === "max-concurrent") {
+    if (!value) {
+      ctx.ui.notify(SETTINGS_USAGE, "warning");
+      return;
+    }
+    const parsed = parseMaxConcurrentInput(value);
+    if ("error" in parsed) {
+      ctx.ui.notify(parsed.error, "error");
+      return;
+    }
+    applySubagentSetting({ maxConcurrent: parsed.value }, ctx);
+    return;
+  }
+  if (key === "nested-spawning") {
+    const enabled = parseOnOff(value);
+    if (enabled === undefined) {
+      ctx.ui.notify(SETTINGS_USAGE, "warning");
+      return;
+    }
+    applySubagentSetting({ allowNestedSpawning: enabled }, ctx);
+    return;
+  }
+  ctx.ui.notify(SETTINGS_USAGE, "warning");
+}
+
 export default function subagentsExtension(pi: ExtensionAPI) {
   runtime.pi = pi;
+
+  // Tools denied via PI_DENY_TOOLS env var (set by parent agent based on frontmatter)
+  const deniedTools = childDeniedTools();
+  // Child subagents cannot spawn further subagents unless the config allows it.
+  const blockNestedSpawning = isNestedSpawningBlocked();
+  const shouldRegister = (name: string) =>
+    !deniedTools.has(name) && !(blockNestedSpawning && SPAWNING_TOOLS.has(name));
+  const subagentToolAvailable = shouldRegister("subagent");
 
   // Capture the UI context for widget updates and restore presentation for
   // subagents whose watchers survived a reload.
@@ -1455,18 +2102,25 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     runtime.agentCatalog = buildAvailableAgentCatalog(
       discoverAgentDefinitions().filter((agent) => !agent.disableModelInvocation),
     );
-    if (runningSubagents.size > 0) {
+    if (runningSubagents.size > 0 || launchQueue.items.length > 0) {
       startWidgetRefresh();
-      startStatusRefresh(pi);
+      if (runningSubagents.size > 0) startStatusRefresh(pi);
       updateWidget();
     }
   });
 
   pi.on("before_agent_start", (event) => {
+    if (!subagentToolAvailable) return;
     const guidelines = event.systemPromptOptions.toolGuidelines.subagent ??= [];
     for (const catalog of [runtime.agentCatalog, runtime.modelCatalog]) {
       if (catalog && !guidelines.includes(catalog)) guidelines.push(catalog);
     }
+    // Replace any stale limit line so a changed setting takes effect.
+    for (let i = guidelines.length - 1; i >= 0; i--) {
+      if (guidelines[i].startsWith(CONCURRENCY_GUIDELINE_PREFIX)) guidelines.splice(i, 1);
+    }
+    const limit = config.behavior.maxConcurrent;
+    if (limit != null) guidelines.push(concurrencyGuideline(limit));
   });
 
   // Clean up on session shutdown
@@ -1484,13 +2138,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       (globalThis as any)[STATUS_INTERVAL_KEY] = null;
     }
 
-    cleanupSubagentsForShutdown((event as any).reason, runningSubagents);
+    cleanupSubagentsForShutdown((event as any).reason, runningSubagents, launchQueue);
   });
-
-  // Tools denied via PI_DENY_TOOLS env var (set by parent agent based on frontmatter)
-  const deniedTools = childDeniedTools();
-
-  const shouldRegister = (name: string) => !deniedTools.has(name);
 
   // ── subagent tool ──
   if (shouldRegister("subagent"))
@@ -1559,96 +2208,30 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         ) {
           throw new Error(`Unsupported parent thinking level: ${parentThinking}`);
         }
-        const running = await launchSubagent(params, ctx, parentThinking);
-
-        // Create a separate AbortController for the watcher
-        // (the tool's signal completes when we return)
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
-
-        // Start widget refresh and status supervision when the first agent launches
-        startWidgetRefresh();
-        startStatusRefresh(pi);
-
-        // Fire-and-forget: start watching in background
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            const completionApi = selectCompletionApi(pi, runtime.pi);
-
-            if (result.ping) {
-              // Subagent is requesting help — steer a ping message with session path for resume
-              const sessionRef = `\n\nSession: ${result.sessionFile}\nResume: pi --session ${result.sessionFile}`;
-              completionApi.sendMessage(
-                {
-                  customType: "subagent_ping",
-                  content: `Sub-agent "${result.ping.name}" needs help (${formatElapsed(result.elapsed)}):\n\n${result.ping.message}${sessionRef}`,
-                  display: true,
-                  details: {
-                    name: result.ping.name,
-                    message: result.ping.message,
-                    agent: running.agent,
-                    sessionFile: result.sessionFile,
-                  },
-                },
-                { triggerTurn: true, deliverAs: "steer" },
-              );
-              return;
-            }
-
-            const basePresentation = resolveResultPresentation(result, running.name);
-            const presentation = running.runtimePlan?.runtimeMismatch
-              ? `${basePresentation}\n\nRuntime warning: ${running.runtimePlan.runtimeMismatch}`
-              : basePresentation;
-
-            completionApi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: presentation,
-                display: true,
-                details: {
-                  name: running.name,
-                  task: running.task,
-                  agent: running.agent,
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: result.sessionFile,
-                  ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                  ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
-                  ...(running.runtimePlan ? { runtimePlan: running.runtimePlan } : {}),
-                },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            selectCompletionApi(pi, runtime.pi).sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Sub-agent "${running.name}" error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name: running.name, task: running.task, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          });
+        const prepared = prepareSubagentLaunch(params, ctx, parentThinking);
+        const scheduled = await scheduleLaunch(prepared, pi);
+        if (scheduled.status === "queued") {
+          return {
+            content: [
+              { type: "text", text: queuedLaunchText(params.name, scheduled.position, scheduled.limit) },
+            ],
+            details: {
+              id: prepared.id,
+              name: params.name,
+              task: params.task,
+              agent: params.agent,
+              sessionFile: prepared.sessionFile,
+              launchScriptFile: prepared.scriptPath,
+              model: prepared.runtimePlan?.model,
+              thinking: prepared.runtimePlan?.thinking,
+              runtimePlan: prepared.runtimePlan,
+              status: "queued",
+              position: scheduled.position,
+              limit: scheduled.limit,
+            },
+          };
+        }
+        const running = scheduled.running;
 
         // Return immediately
         return {
@@ -1714,6 +2297,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       renderResult(result, _opts, theme) {
         const details = result.details as any;
         const name = details?.name ?? "(unnamed)";
+
+        if (details?.status === "queued") return renderQueuedResult(name, details.position, theme);
 
         // "Started" result — tool returned immediately
         if (details?.status === "started") {
@@ -1894,6 +2479,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const details = result.details as any;
         const name = details?.name ?? "Resume";
 
+        if (details?.status === "queued") return renderQueuedResult(name, details.position, theme);
+
         if (details?.status === "started") {
           return new Text(
             theme.fg("accent", "▸") +
@@ -1913,8 +2500,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         const name = params.name ?? "Resume";
         const { autoExit, interactive } = resolveResumeLaunchBehavior(params);
-        const startTime = Date.now();
-        const id = Math.random().toString(16).slice(2, 10);
 
         if (!isTerminalAvailable()) {
           return muxUnavailableResult();
@@ -1942,198 +2527,51 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
-        // Record entry count before resuming so we can extract new messages
-        const entryCountBefore = getNewEntries(sessionPath, 0).length;
-
-        const parts = buildPiSessionArgs(sessionPath, SUBAGENTS_DIR, policy.toolAllowlist, shellQuote);
-
-        const sessionId = ctx.sessionManager.getSessionId();
-        const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
-        const activityFile = getSubagentActivityFile(artifactDir, id);
-        mkdirSync(dirname(activityFile), { recursive: true });
-
-        let resumeMsgFile: string | undefined;
-        if (params.message) {
-          const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-          resumeMsgFile = join(
-            artifactDir,
-            "subagent-resume",
-            `${name
-              .toLowerCase()
-              .replace(/[^a-z0-9\s-]/g, "")
-              .replace(/\s+/g, "-")
-              .replace(/-+/g, "-")
-              .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
-          );
-          mkdirSync(dirname(resumeMsgFile), { recursive: true });
-          writeFileSync(resumeMsgFile, params.message, "utf8");
-          parts.push(shellQuote(`@${resumeMsgFile}`));
-        }
-
-        // Build env prefix — propagate PI_CODING_AGENT_DIR for config isolation
-        const resumeEnvParts: string[] = [];
-        if (process.env.PI_CODING_AGENT_DIR) {
-          resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellQuote(process.env.PI_CODING_AGENT_DIR)}`);
-        }
-        resumeEnvParts.push(piDenyToolsAssignment(childDeniedTools(policy.denyTools), shellQuote));
-        resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellQuote(name)}`);
-        if (policy.agent) {
-          // Restores the self-spawn guard and the child's role label.
-          resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellQuote(policy.agent)}`);
-        }
-        resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellQuote(sessionPath)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ID=${shellQuote(id)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellQuote(activityFile)}`);
-        if (autoExit) {
-          resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
-        }
-        const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
-
-        const command = `${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
-        const launchScriptFile = join(
-          artifactDir,
-          "subagent-scripts",
-          `${name
-            .toLowerCase()
-            .replace(/[^a-z0-9\s-]/g, "")
-            .replace(/\s+/g, "-")
-            .replace(/-+/g, "-")
-            .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
-        );
-        const surface = await launchSubagentTerminal({
+        const prepared = prepareResumeLaunch({
           name,
-          task: params.message ?? "resumed session",
-          cwd: ctx.cwd,
-          layout: resolveSubagentLayout(),
-          command,
-          scriptPath: launchScriptFile,
-        });
-
-        // Register as a running subagent for widget tracking
-        const running: RunningSubagent = {
-          id,
-          name,
-          task: params.message ?? "resumed session",
-          agent: policy.agent,
-          surface,
-          startTime,
-          sessionFile: sessionPath,
-          launchScriptFile,
-          activityFile,
+          message: params.message,
+          autoExit,
           interactive,
-          runtimePlan: undefined,
-          lifecycle: createLifecycle(startTime),
-        };
-        runningSubagents.set(id, running);
-        startWidgetRefresh();
-        startStatusRefresh(pi);
+          sessionPath,
+          policy,
+          sessionManager: ctx.sessionManager,
+          cwd: ctx.cwd,
+        });
+        const scheduled = await scheduleLaunch(prepared, pi);
 
-        // Fire-and-forget watcher
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
-
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            const completionApi = selectCompletionApi(pi, runtime.pi);
-
-            if (result.ping) {
-              const sessionRef = `\n\nSession: ${sessionPath}\nResume: pi --session ${sessionPath}`;
-              completionApi.sendMessage(
-                {
-                  customType: "subagent_ping",
-                  content: `Sub-agent "${result.ping.name}" needs help (${formatElapsed(result.elapsed)}):\n\n${result.ping.message}${sessionRef}`,
-                  display: true,
-                  details: {
-                    name: result.ping.name,
-                    message: result.ping.message,
-                    ...(policy.agent ? { agent: policy.agent } : {}),
-                    sessionFile: sessionPath,
-                  },
-                },
-                { triggerTurn: true, deliverAs: "steer" },
-              );
-              return;
-            }
-
-            const allEntries = getNewEntries(sessionPath, entryCountBefore);
-            const summary = findLastAssistantMessage(allEntries) ??
-              (result.errorMessage
-                ? `Subagent error: ${result.errorMessage}`
-                : result.exitCode !== 0
-                  ? `Resumed session exited with code ${result.exitCode}`
-                  : "Resumed session exited without new output");
-            const basePresentation = resolveResultPresentation(
-              { ...result, summary, sessionFile: sessionPath },
+        if (scheduled.status === "queued") {
+          return {
+            content: [
+              { type: "text", text: queuedLaunchText(name, scheduled.position, scheduled.limit) },
+            ],
+            details: {
+              id: prepared.id,
               name,
-            );
-            const presentation = running.runtimePlan?.runtimeMismatch
-              ? `${basePresentation}\n\nRuntime warning: ${running.runtimePlan.runtimeMismatch}`
-              : basePresentation;
-
-            completionApi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: presentation,
-                display: true,
-                details: {
-                  name,
-                  task: params.message ?? "resumed session",
-                  ...(policy.agent ? { agent: policy.agent } : {}),
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: sessionPath,
-                  ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                  ...(running.runtimePlan ? { runtimePlan: running.runtimePlan } : {}),
-                },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            selectCompletionApi(pi, runtime.pi).sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Resume error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          });
+              sessionPath,
+              launchScriptFile: prepared.scriptPath,
+              status: "queued",
+              position: scheduled.position,
+              limit: scheduled.limit,
+            },
+          };
+        }
 
         return {
           content: [{ type: "text", text: `Session "${name}" resumed.` }],
           details: {
-            id,
+            id: prepared.id,
             name,
             sessionPath,
-            launchScriptFile,
+            launchScriptFile: prepared.scriptPath,
             status: "started",
           },
         };
       },
     });
 
+  // Spawn-driving commands only make sense where the subagent tool exists.
   // /iterate command — fork the session into a subagent
-  pi.registerCommand("iterate", {
+  if (subagentToolAvailable) pi.registerCommand("iterate", {
     description: "Fork session into a subagent for focused work (bugfixes, iteration)",
     handler: async (args, _ctx) => {
       const task = args.trim() || "";
@@ -2145,7 +2583,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   });
 
   // /subagent command — spawn a subagent by name
-  pi.registerCommand("subagent", {
+  if (subagentToolAvailable) pi.registerCommand("subagent", {
     description: "Spawn a subagent: /subagent <agent> <task>",
     handler: async (args, ctx) => {
       const trimmed = args.trim();
@@ -2318,7 +2756,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   });
 
   // /plan command — start the full planning workflow
-  pi.registerCommand("plan", {
+  if (subagentToolAvailable) pi.registerCommand("plan", {
     description: "Start a planning session: /plan <what to build>",
     handler: async (args, ctx) => {
       const task = args.trim();
@@ -2334,6 +2772,16 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       pi.sendUserMessage(
         `<skill name="plan" location="${planSkillPath}">\n${content.trim()}\n</skill>\n\n${task}`,
       );
+    },
+  });
+
+  // /subagent-settings — view and change concurrency and nesting settings.
+  // Parent-only: a child's config edits would not reach the parent process.
+  if (!process.env.PI_SUBAGENT_ID) pi.registerCommand("subagent-settings", {
+    description: "Subagent settings: max concurrent subagents, nested spawning",
+    getArgumentCompletions: subagentSettingsCompletions,
+    handler: async (args, ctx) => {
+      await runSubagentSettingsCommand(args, ctx);
     },
   });
 }

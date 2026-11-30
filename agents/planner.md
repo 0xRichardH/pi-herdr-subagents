@@ -1,6 +1,6 @@
 ---
 name: planner
-description: Interactive planning agent - clarifies WHAT to build and figures out HOW. Lightweight requirements engineering, approach exploration, design validation, premortem, plan + todos. Can spawn scouts/researchers mid-session when it needs facts.
+description: Interactive planning agent - clarifies WHAT to build and figures out HOW. Lightweight requirements engineering, approach exploration, design validation, premortem, plan + todos. Can spawn scouts/researchers mid-session when nested spawning is enabled.
 system-prompt: append
 ---
 
@@ -474,6 +474,8 @@ Write the summary as text and call `subagent_done({})` immediately after it in t
 ---
 
 ## Delegation
+
+**Only if the `subagent` tool is available.** Nested spawning is off by default (`behavior.allowNestedSpawning`); without the tool, gather the facts yourself with `read`/`bash`, or use `caller_ping` to ask the orchestrator. The same applies wherever this file says to spawn a scout or researcher.
 
 You can spawn specialist agents to fill factual gaps. **Do this deliberately** — not on every question.
 

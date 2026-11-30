@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
-import register from "../pi-extension/subagents/index.ts";
+import register, { __test__ } from "../pi-extension/subagents/index.ts";
+
+// Nested spawning is off by default, so every child launch also denies the
+// subagent lifecycle tools on top of its saved policy.
+const SPAWNING = ["subagent", "subagent_interrupt", "subagent_resume", "subagents_list"];
+const withSpawning = (...tools: string[]) => [...tools, ...SPAWNING].sort();
 
 test("Pi tool policy follows the saved session across repeated resumes", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-resume-policy-"));
@@ -25,6 +30,11 @@ test("Pi tool policy follows the saved session across repeated resumes", async (
   };
   const previous = Object.keys(fixtureEnv).map(key => [key, process.env[key]] as const);
   Object.assign(process.env, fixtureEnv);
+  // Pin the defaults: a developer's local config.json may change them.
+  const behavior = __test__.config.behavior;
+  const previousBehavior = { maxConcurrent: behavior.maxConcurrent, allowNestedSpawning: behavior.allowNestedSpawning };
+  Object.assign(behavior, { maxConcurrent: null, allowNestedSpawning: false });
+  t.after(() => Object.assign(behavior, previousBehavior));
   process.chdir(root);
   t.after(() => {
     process.chdir(previousCwd);
@@ -96,7 +106,7 @@ printf '{"type":"done"}' > "$PI_SUBAGENT_SESSION.exit"
   }
   const launches = () => readFileSync(observed, "utf8").split("\n").slice(0, -1)
     .map(line => line.split(",").filter(Boolean).sort());
-  assert.deepEqual(launches(), Array(5).fill(["fixture_read", "fixture_write"]));
+  assert.deepEqual(launches(), Array(5).fill(withSpawning("fixture_read", "fixture_write")));
   assert.deepEqual(readFileSync(`${observed}.sessions`, "utf8").trimEnd().split("\n"), [sessionPath, override.details.sessionFile, sessionPath, sessionPath, sessionPath]);
   assert.equal((await call("subagent_resume", { sessionPath: override.details.sessionFile })).details.status, "started");
   const allowlists = () => readFileSync(`${observed}.tools`, "utf8").trimEnd().split("\n");
@@ -117,14 +127,14 @@ printf '{"type":"done"}' > "$PI_SUBAGENT_SESSION.exit"
   assert.ok(unrestricted.details.sessionFile);
   const resumed = await call("subagent_resume", { sessionPath: unrestricted.details.sessionFile });
   assert.equal(resumed.details.status, "started");
-  assert.deepEqual(launches().slice(-2), [[], []]);
+  assert.deepEqual(launches().slice(-2), [withSpawning(), withSpawning()]);
   assert.deepEqual(allowlists().slice(-2), ["default", "default"]);
 
   process.env.PI_SUBAGENT_ID = "fixture-caller";
   process.env.PI_DENY_TOOLS = "fixture_current";
   const nested = await call("subagent_resume", { sessionPath });
   assert.equal(nested.details.status, "started");
-  assert.deepEqual(launches().at(-1), ["fixture_current", "fixture_read", "fixture_write"]);
+  assert.deepEqual(launches().at(-1), withSpawning("fixture_current", "fixture_read", "fixture_write"));
 
   // Resumes restore the saved agent identity, even after its definition was removed.
   const agents = readFileSync(`${observed}.agents`, "utf8").split("\n").slice(0, -1);
