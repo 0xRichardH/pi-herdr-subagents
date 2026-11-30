@@ -1,3 +1,4 @@
+import { resolveLaunchIdentity } from "../identity.ts";
 import type {
   HarnessDriver,
   SubagentLaunchContext,
@@ -21,7 +22,6 @@ export class GrokHarnessDriver implements HarnessDriver {
   buildCommand(context: SubagentLaunchContext): BuiltHarnessCommand {
     const {
       params,
-      agentDefs,
       effectiveModel,
       effectiveCwd,
       shellQuote,
@@ -41,7 +41,7 @@ export class GrokHarnessDriver implements HarnessDriver {
       cmdParts.push("--model", shellQuote(effectiveModel));
     }
 
-    const sp = params.systemPrompt ?? agentDefs?.body;
+    const sp = resolveLaunchIdentity(context);
     if (sp) {
       cmdParts.push("--system-prompt", shellQuote(sp));
     }

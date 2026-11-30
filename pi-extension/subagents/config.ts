@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseModelConfig, type ModelConfig } from "./model-config.ts";
-import { parseStatusConfig, type StatusConfig } from "./status.ts";
+import { DEFAULT_STATUS_LINE_LIMIT, parseStatusConfig, type StatusConfig } from "./status.ts";
 
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const DEFAULT_CONFIG_PATH = join(PACKAGE_ROOT, "config.json");
@@ -22,6 +22,8 @@ export interface SubagentConfig {
   models: ModelConfig;
   environment: EnvironmentConfig;
   behavior: BehaviorConfig;
+  /** Set when config.json could not be loaded and the defaults are in effect. */
+  loadError?: string;
 }
 
 const DEFAULT_ENVIRONMENT: EnvironmentConfig = { allowOutsideHerdr: false };
@@ -125,8 +127,36 @@ function loadSubagentConfig(): SubagentConfig {
 let cachedConfig: SubagentConfig | undefined;
 
 export function getSubagentConfig(): SubagentConfig {
-  cachedConfig ??= loadSubagentConfig();
+  cachedConfig ??= loadSubagentConfigOrDefaults();
   return cachedConfig;
+}
+
+/** A fresh, mutable copy of the default config. */
+export function createDefaultSubagentConfig(): SubagentConfig {
+  return {
+    status: { enabled: true, lineLimit: DEFAULT_STATUS_LINE_LIMIT },
+    models: { agents: {} },
+    environment: { ...DEFAULT_ENVIRONMENT },
+    behavior: { ...DEFAULT_BEHAVIOR },
+  };
+}
+
+/**
+ * Load the config without throwing. An invalid or unreadable config.json
+ * must not take the whole extension down: fall back to the defaults and
+ * record the problem in `loadError` so the UI can warn about it.
+ */
+export function loadSubagentConfigOrDefaults(
+  load: () => SubagentConfig = loadSubagentConfig,
+): SubagentConfig {
+  try {
+    return load();
+  } catch (error) {
+    return {
+      ...createDefaultSubagentConfig(),
+      loadError: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 export function getEnvironmentConfig(): EnvironmentConfig {

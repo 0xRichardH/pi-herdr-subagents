@@ -1,3 +1,4 @@
+import { resolveLaunchIdentity } from "../identity.ts";
 import type {
   HarnessDriver,
   SubagentLaunchContext,
@@ -68,7 +69,7 @@ export class GenericHarnessDriver implements HarnessDriver {
         cmdParts.push("--model", shellQuote(effectiveModel));
       }
 
-      const sp = params.systemPrompt ?? agentDefs?.body;
+      const sp = resolveLaunchIdentity(context);
       if (sp) {
         cmdParts.push("--system-prompt", shellQuote(sp));
       }

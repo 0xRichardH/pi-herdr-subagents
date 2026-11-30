@@ -1,3 +1,4 @@
+import { resolveLaunchIdentity } from "../identity.ts";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -52,14 +53,19 @@ export class ClaudeHarnessDriver implements HarnessDriver {
   buildCommand(context: SubagentLaunchContext): BuiltHarnessCommand {
     const {
       params,
-      agentDefs,
       effectiveModel,
       subagentsDir,
       effectiveCwd,
+      artifactDir,
       shellQuote,
     } = context;
 
-    const sentinelFile = `/tmp/pi-claude-${params.id}-done`;
+    // Keep the completion sentinel in a private per-session folder rather than
+    // a predictable path in shared /tmp, where another local user could
+    // pre-create it (faking a result) or plant a symlink for the hook to follow.
+    const sentinelDir = join(artifactDir, "claude-sentinels");
+    mkdirSync(sentinelDir, { recursive: true, mode: 0o700 });
+    const sentinelFile = join(sentinelDir, `${params.id}-done`);
     const pluginDir = join(subagentsDir, "plugin");
 
     const cmdParts: string[] = [];
@@ -76,7 +82,7 @@ export class ClaudeHarnessDriver implements HarnessDriver {
       cmdParts.push("--model", shellQuote(effectiveModel));
     }
 
-    const sp = params.systemPrompt ?? agentDefs?.body;
+    const sp = resolveLaunchIdentity(context);
     if (sp) {
       cmdParts.push("--append-system-prompt", shellQuote(sp));
     }
