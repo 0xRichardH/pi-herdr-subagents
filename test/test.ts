@@ -35,6 +35,12 @@ import {
   parseModelConfig,
   resolveModelDefault,
 } from "../pi-extension/subagents/model-config.ts";
+import { readPiToolPolicy, writePiToolPolicy } from "../pi-extension/subagents/tool-policy.ts";
+import {
+  createDefaultSubagentConfig,
+  getSubagentConfig,
+  loadSubagentConfigOrDefaults,
+} from "../pi-extension/subagents/config.ts";
 import {
   advanceStatusState,
   capStatusLines,
@@ -3276,5 +3282,81 @@ describe("subagent surface layout", () => {
       assert.equal(resolveSubagentLayout({ PI_SUBAGENT_LAYOUT: "split" }), "right");
       assert.equal(resolveSubagentLayout({}), "tab");
     });
+  });
+});
+
+describe("tool policy agent identity", () => {
+  it("round-trips the agent name", () => {
+    withTempDir((dir) => {
+      const session = join(dir, "s.jsonl");
+      writePiToolPolicy(session, { denyTools: ["bash"], toolAllowlist: null, agent: "scout" });
+      assert.deepEqual(readPiToolPolicy(session), { denyTools: ["bash"], toolAllowlist: null, agent: "scout" });
+    });
+  });
+
+  it("loads older records without an agent", () => {
+    withTempDir((dir) => {
+      const session = join(dir, "s.jsonl");
+      writeFileSync(`${session}.tool-policy.json`, JSON.stringify({ version: 2, sessionPath: session, denyTools: [], toolAllowlist: null }));
+      assert.deepEqual(readPiToolPolicy(session), { denyTools: [], toolAllowlist: null });
+    });
+  });
+
+  it("ignores a non-string agent", () => {
+    withTempDir((dir) => {
+      const session = join(dir, "s.jsonl");
+      writeFileSync(`${session}.tool-policy.json`, JSON.stringify({ version: 2, sessionPath: session, denyTools: [], toolAllowlist: null, agent: 7 }));
+      assert.deepEqual(readPiToolPolicy(session), { denyTools: [], toolAllowlist: null });
+    });
+  });
+});
+
+describe("invalid config falls back to defaults", () => {
+  it("returns fresh defaults and the load error", () => {
+    const fallback = loadSubagentConfigOrDefaults(() => {
+      throw new Error("Invalid subagent config in /x/config.json: behavior.closeOnDone must be a boolean");
+    });
+    const { loadError, ...config } = fallback;
+    assert.equal(loadError, "Invalid subagent config in /x/config.json: behavior.closeOnDone must be a boolean");
+    assert.deepEqual(config, createDefaultSubagentConfig());
+
+    config.behavior.closeOnDone = false;
+    config.models.agents.scout = "p/m";
+    assert.equal(createDefaultSubagentConfig().behavior.closeOnDone, true, "defaults are not shared");
+    assert.deepEqual(createDefaultSubagentConfig().models.agents, {});
+  });
+
+  it("passes a valid config through without an error", () => {
+    const valid = { ...createDefaultSubagentConfig(), behavior: { closeOnDone: false, separateChildSessions: true } };
+    const result = loadSubagentConfigOrDefaults(() => valid);
+    assert.equal(result, valid);
+    assert.equal(result.loadError, undefined);
+  });
+
+  it("warns once on session start when the config could not be loaded", () => {
+    const config = getSubagentConfig();
+    const previous = config.loadError;
+    config.loadError = "Invalid subagent config in /x/config.json: bad";
+    try {
+      const { api, eventHandlers } = createMockExtensionApi();
+      (subagentsModule as any).default(api);
+      const notes: Array<{ message: string; type?: string }> = [];
+      const ctx = {
+        hasUI: false,
+        ui: { notify: (message: string, type?: string) => notes.push({ message, type }) },
+        modelRegistry: { find: () => undefined, getAvailable: () => [] },
+        scopedModels: [],
+      };
+      const [sessionStart] = eventHandlers.get("session_start") ?? [];
+      sessionStart({}, ctx);
+      sessionStart({}, ctx);
+
+      assert.equal(notes.length, 1);
+      assert.equal(notes[0].type, "warning");
+      assert.match(notes[0].message, /config\.json: bad\. Subagents are using default settings/);
+      assert.equal(config.loadError, undefined);
+    } finally {
+      config.loadError = previous;
+    }
   });
 });
