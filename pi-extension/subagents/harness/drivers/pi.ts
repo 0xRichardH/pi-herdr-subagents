@@ -7,6 +7,7 @@ import type {
 } from "../types.ts";
 import type { ResolvedRuntimePlan } from "../../runtime-routing.ts";
 import { piDenyToolsAssignment } from "../../tool-policy.ts";
+import { getSubagentActivityFile } from "../../activity.ts";
 
 const SUBAGENT_CONTROL_TOOLS = ["caller_ping", "subagent_done"] as const;
 
@@ -134,7 +135,8 @@ export class PiHarnessDriver implements HarnessDriver {
     }
     envParts.push(`PI_SUBAGENT_SESSION=${shellQuote(subagentSessionFile)}`);
     envParts.push(`PI_SUBAGENT_ID=${shellQuote(params.id)}`);
-    const activityFile = join(artifactDir, `subagent-activity-${params.id}.json`);
+    // Must match the path the parent watches, or lifecycle never sees activity.
+    const activityFile = context.activityFile ?? getSubagentActivityFile(artifactDir, params.id);
     envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellQuote(activityFile)}`);
 
     const fullTask = taskDelivery === "direct"
@@ -175,7 +177,11 @@ export class PiHarnessDriver implements HarnessDriver {
 
     return {
       command,
-      piToolPolicy: { denyTools: [...(denySet ?? [])], toolAllowlist },
+      piToolPolicy: {
+        denyTools: [...(denySet ?? [])],
+        toolAllowlist,
+        ...(params.agent ? { agent: params.agent } : {}),
+      },
       sessionFile: subagentSessionFile,
       cli: "pi",
       launchScriptPreamble: [

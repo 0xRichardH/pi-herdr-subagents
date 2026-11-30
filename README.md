@@ -268,6 +268,8 @@ The copyable example is model-neutral, so it works without requiring credentials
 
 `behavior.separateChildSessions` defaults to `false`. Set it to `true` to save new Pi child sessions in `subagents/` inside the workspace's Pi session directory. This keeps standalone, lineage-only, and forked child sessions out of Pi's default resume picker. Existing session files stay where they are.
 
+If `config.json` is invalid, the extension keeps working with default settings and shows a warning naming the problem.
+
 `config.json` is gitignored so local overrides don't get committed.
 
 ---
@@ -299,7 +301,7 @@ subagent({ name: "Designer", agent: "game-designer", cwd: "agents/game-designer"
 | `interactive`          | boolean | derived        | Mark this spawn as interactive (don't wake the parent on stall/recovery). Defaults to the agent's `interactive` frontmatter, otherwise the inverse of `auto-exit`. |
 | `model`                | string  | agent, configured, or parent | Exact authenticated `provider/model-id`; resolution is tool argument → agent frontmatter → per-agent config → global config → parent |
 | `thinking`             | string  | agent or parent | Pi thinking level (`off` through `max`); resolution is tool argument → agent frontmatter → parent |
-| `systemPrompt`         | string  | —              | Append to system prompt                                                                           |
+| `systemPrompt`         | string  | —              | Extra role instructions, added after the named agent's own instructions (never replacing them)     |
 | `skills`               | string  | —              | Comma-separated skill names                                                                       |
 | `tools`                | string  | —              | Comma-separated tool names                                                                        |
 | `cwd`                  | string  | —              | Working directory for the sub-agent (see [Role Folders](#role-folders))                           |

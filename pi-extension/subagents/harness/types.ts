@@ -48,6 +48,9 @@ export interface SubagentLaunchContext {
   inheritsConversationContext: boolean;
   taskDelivery: "direct" | "artifact";
   denySet?: Set<string>;
+  /** Activity snapshot path the parent watches (see getSubagentActivityFile). */
+  activityFile?: string;
+  /** Resolved role instructions: agent body, then any caller systemPrompt. */
   identity?: string | null;
   identityInSystemPrompt?: boolean;
   systemPromptMode?: string;

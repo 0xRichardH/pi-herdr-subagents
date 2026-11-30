@@ -48,6 +48,7 @@ esac
 set -eu
 printf '%s\\n' "\${PI_DENY_TOOLS-}" >> "$POLICY_LOG"
 printf '%s\\n' "$PI_SUBAGENT_SESSION" >> "$POLICY_LOG.sessions"
+printf '%s\\n' "\${PI_SUBAGENT_AGENT-}" >> "$POLICY_LOG.agents"
 allowlist=default
 while [ "$#" -gt 0 ]; do
   if [ "$1" = --tools ]; then allowlist=$2; break; fi
@@ -124,6 +125,11 @@ printf '{"type":"done"}' > "$PI_SUBAGENT_SESSION.exit"
   const nested = await call("subagent_resume", { sessionPath });
   assert.equal(nested.details.status, "started");
   assert.deepEqual(launches().at(-1), ["fixture_current", "fixture_read", "fixture_write"]);
+
+  // Resumes restore the saved agent identity, even after its definition was removed.
+  const agents = readFileSync(`${observed}.agents`, "utf8").split("\n").slice(0, -1);
+  const named = "policy-fixture";
+  assert.deepEqual(agents, [named, named, named, named, named, named, "", "", named]);
 
   writeFileSync(`${sessionPath}.tool-policy.json`, "{");
   await assertPolicyError(sessionPath);

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseModelConfig, type ModelConfig } from "./model-config.ts";
-import { parseStatusConfig, type StatusConfig } from "./status.ts";
+import { DEFAULT_STATUS_LINE_LIMIT, parseStatusConfig, type StatusConfig } from "./status.ts";
 
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const DEFAULT_CONFIG_PATH = join(PACKAGE_ROOT, "config.json");
@@ -24,8 +24,35 @@ export interface SubagentConfig {
   behavior: BehaviorConfig;
 }
 
+export interface SubagentConfigPaths {
+  configPath: string;
+  examplePath: string;
+}
+
+const DEFAULT_PATHS: SubagentConfigPaths = {
+  configPath: DEFAULT_CONFIG_PATH,
+  examplePath: CONFIG_EXAMPLE_PATH,
+};
+
 const DEFAULT_ENVIRONMENT: EnvironmentConfig = { allowOutsideHerdr: false };
 const DEFAULT_BEHAVIOR: BehaviorConfig = { closeOnDone: true, separateChildSessions: false };
+
+export const DEFAULT_SUBAGENT_CONFIG: Readonly<SubagentConfig> = Object.freeze({
+  status: Object.freeze({ enabled: true, lineLimit: DEFAULT_STATUS_LINE_LIMIT }),
+  models: Object.freeze({ agents: Object.freeze({}) as Record<string, string> }),
+  environment: Object.freeze({ ...DEFAULT_ENVIRONMENT }),
+  behavior: Object.freeze({ ...DEFAULT_BEHAVIOR }),
+});
+
+/** A mutable deep copy of the defaults, safe to cache and update in place. */
+export function createDefaultSubagentConfig(): SubagentConfig {
+  return {
+    status: { ...DEFAULT_SUBAGENT_CONFIG.status },
+    models: { agents: {} },
+    environment: { ...DEFAULT_SUBAGENT_CONFIG.environment },
+    behavior: { ...DEFAULT_SUBAGENT_CONFIG.behavior },
+  };
+}
 
 function parseEnvironmentConfig(raw: unknown, source: string): EnvironmentConfig {
   if (raw == null) return DEFAULT_ENVIRONMENT;
@@ -90,7 +117,7 @@ function parseSubagentConfig(raw: unknown, source = "config.json"): SubagentConf
   };
 }
 
-function readConfigSource(configPath: string, examplePath: string): { sourcePath: string; raw: string } {
+function readConfigSource({ configPath, examplePath }: SubagentConfigPaths): { sourcePath: string; raw: string } {
   try {
     return { sourcePath: configPath, raw: readFileSync(configPath, "utf8") };
   } catch (error) {
@@ -109,8 +136,8 @@ function readConfigSource(configPath: string, examplePath: string): { sourcePath
   }
 }
 
-function loadSubagentConfig(): SubagentConfig {
-  const { sourcePath, raw } = readConfigSource(DEFAULT_CONFIG_PATH, CONFIG_EXAMPLE_PATH);
+export function loadSubagentConfig(paths: SubagentConfigPaths = DEFAULT_PATHS): SubagentConfig {
+  const { sourcePath, raw } = readConfigSource(paths);
 
   let parsed: unknown;
   try {
@@ -123,10 +150,38 @@ function loadSubagentConfig(): SubagentConfig {
 }
 
 let cachedConfig: SubagentConfig | undefined;
+let cachedConfigError: string | undefined;
 
 export function getSubagentConfig(): SubagentConfig {
   cachedConfig ??= loadSubagentConfig();
   return cachedConfig;
+}
+
+/**
+ * Load the config without throwing. An invalid or unreadable config falls
+ * back to a fresh copy of the defaults (cached, so every reader sees the same
+ * object) and reports the problem as `error`.
+ */
+export function loadSubagentConfigSafely(
+  paths: SubagentConfigPaths = DEFAULT_PATHS,
+): { config: SubagentConfig; error?: string } {
+  const useCache = paths === DEFAULT_PATHS;
+  if (useCache && cachedConfig) {
+    return cachedConfigError ? { config: cachedConfig, error: cachedConfigError } : { config: cachedConfig };
+  }
+  let config: SubagentConfig;
+  let error: string | undefined;
+  try {
+    config = loadSubagentConfig(paths);
+  } catch (caught) {
+    config = createDefaultSubagentConfig();
+    error = caught instanceof Error ? caught.message : String(caught);
+  }
+  if (useCache) {
+    cachedConfig = config;
+    cachedConfigError = error;
+  }
+  return error ? { config, error } : { config };
 }
 
 export function getEnvironmentConfig(): EnvironmentConfig {
