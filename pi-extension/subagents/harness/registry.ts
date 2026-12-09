@@ -4,6 +4,7 @@ import { ClaudeHarnessDriver } from "./drivers/claude.ts";
 import { OpenCodeHarnessDriver } from "./drivers/opencode.ts";
 import { CodexHarnessDriver } from "./drivers/codex.ts";
 import { GrokHarnessDriver } from "./drivers/grok.ts";
+import { AgyHarnessDriver } from "./drivers/agy.ts";
 import { GenericHarnessDriver } from "./drivers/generic.ts";
 
 const drivers = new Map<string, HarnessDriver>();
@@ -15,6 +16,7 @@ const defaultDrivers: HarnessDriver[] = [
   new OpenCodeHarnessDriver(),
   new CodexHarnessDriver(),
   new GrokHarnessDriver(),
+  new AgyHarnessDriver(),
 ];
 
 for (const driver of defaultDrivers) {

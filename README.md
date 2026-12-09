@@ -155,6 +155,7 @@ Agents default to running with `pi`, but can run inside any supported harness CL
 | **Codex** | `codex` | bare model ID | Runs `codex --model <model>` with optional `--reasoning-effort` |
 | **Claude Code** | `claude` | bare model ID | Runs `claude --model <model>` with autonomous completion hook |
 | **Grok** | `grok` | bare model ID | Runs `grok --model <model> <task>` |
+| **Antigravity CLI** | `agy` | `cli-model:` (agy model ID) | Runs the `agy` TUI with a Stop-hook completion plugin; see [Antigravity CLI](#antigravity-cli-agy) |
 | **Custom / Generic** | any CLI name | bare model ID | Supports custom `command:` template (e.g. `command: "aider --model {model} --message {task}"`) |
 
 Claude Code completion follows the resolved `auto-exit` setting. For autonomous
@@ -165,6 +166,43 @@ status notifications. The hook uses `last_assistant_message` when available and
 falls back to the last 4 MiB of transcript text on older Claude versions. Completion is published
 atomically, after saving the transcript pointer, so Pi cannot consume a partial
 result. A temporarily missing transcript does not block completion.
+
+#### Antigravity CLI (`agy`)
+
+`cli: agy` runs Google's Antigravity CLI in its full interactive TUI:
+`agy --prompt-interactive "<task>" --dangerously-skip-permissions`. The task is
+trusted for that session only through `--settings` (`trustedWorkspaces`), so the
+folder-trust dialog never blocks a run and agy's saved settings are untouched.
+
+agy models are not in Pi's catalog, so set them with `cli-model:` instead of
+`model:`; it is passed to `agy --model` as is (see `agy models`). Without it,
+agy uses its own default model. An explicit `thinking:` override maps to
+`agy --effort`; inherited thinking is not forwarded.
+
+```markdown
+---
+name: gemini
+description: Gemini via the Antigravity CLI
+cli: agy
+cli-model: gemini-4-hydrogen-high
+auto-exit: true
+---
+```
+
+Completion uses a Stop hook, like Claude Code. On launch the driver installs a
+small plugin into `~/.gemini/config/plugins/pi-herdr-subagents/`. agy shares that
+folder with the Antigravity IDE and app, so the hook does nothing unless the Pi
+launcher set `PI_AGY_SENTINEL`. When a turn ends normally, the hook reads the
+final reply from agy's transcript and publishes it atomically, then writes the
+same completion sidecar `subagent_done` uses. That makes `behavior.closeOnDone`
+work for agy: `false` keeps the agy TUI open for follow-up after the result is
+delivered. Failed turns (`ERROR`, invocation or token limits) are reported as
+failures. Interrupted turns (Escape) do not complete the run. The result
+includes the agy conversation ID; continue it with `agy --conversation <id>`.
+
+`subagent_interrupt` and `subagent_resume` are not supported for agy yet, and
+Pi's `tools`, `deny-tools` and `spawning` restrictions do not apply: agy runs
+with its own tools.
 
 ---
 
@@ -246,6 +284,8 @@ cp config.json.example config.json
 }
 ```
 
+A user-level `~/.pi/agent/pi-herdr-subagents.json` (or `$PI_CODING_AGENT_DIR/pi-herdr-subagents.json`), when present, is used instead of the package's `config.json`. It survives package reinstalls and can live in your dotfiles. `PI_HERDR_SUBAGENTS_CONFIG` points at a different file; set it empty to ignore the user file.
+
 The copyable example is model-neutral, so it works without requiring credentials for a specific provider. To configure models, replace the empty section with exact IDs from your authenticated model catalog:
 
 ```json
@@ -261,6 +301,19 @@ The copyable example is model-neutral, so it works without requiring credentials
 ```
 
 `models.default` sets the model for subagents that do not specify a model. `models.agents` sets per-agent defaults, keyed by the agent name passed to `subagent({ agent: ... })`. Explicit `model` tool arguments take precedence, followed by agent frontmatter, per-agent config, the global default, and finally the parent model. Model values must be exact authenticated `provider/model-id` references.
+
+To stop subagents from inheriting the parent's model, route them to another harness CLI by default:
+
+```json
+{
+  "defaults": {
+    "cli": "agy",
+    "cliModel": "gemini-4-hydrogen-high"
+  }
+}
+```
+
+`defaults.cli` applies to bare spawns and named agents that set neither `cli` nor a Pi model (tool argument, frontmatter, `models.agents` or `models.default`). `defaults.cliModel` is the CLI-native model, used when the agent has no `cli-model`. Agents with `cli: pi` or an explicit Pi model stay on Pi, and full-context forks (`/iterate`, `fork: true`) always run on Pi. The tool guidance tells the orchestrator which agents run where.
 
 `environment.allowOutsideHerdr` permits orchestration outside the selected host and defaults to `false`. For TUI, the `herdr` CLI and `herdr workspace list` must respond. Tabs use the first workspace when the current pane cannot be resolved. Splits fall back to a new tab without a parent pane. For core, choose `PI_SUBAGENT_BACKEND=herdr-core`; the extension requires `hc` or `herdr-core` and a reachable core server. An override does not bypass this permission.
 
@@ -333,6 +386,8 @@ subagent_done({ close: false });
 ```
 
 The result is still delivered to the parent as a steer message. The pane stays open and idle, so the next message can continue the same conversation in place. The orchestrator sees that the pane stayed open and can send a follow-up there instead of starting a new tab with `subagent_resume`. Omitting `close` uses `behavior.closeOnDone` from `config.json`, which defaults to `true`.
+
+Antigravity CLI (`agy`) subagents cannot call `subagent_done`; their Stop hook follows `behavior.closeOnDone` instead, so `false` keeps the agy TUI open after its result is delivered.
 
 ---
 
@@ -433,6 +488,7 @@ You are a specialized agent that does X...
 | `name`        | string  | Agent name (used in `agent: "my-agent"`)                                                                                                                                                                                                                                    |
 | `description` | string  | Shown in `subagents_list` output                                                                                                                                                                                                                                            |
 | `model`       | string  | Optional exact authenticated model default; omit to inherit the parent                                                                                                                                                                                                      |
+| `cli-model`   | string  | Model ID passed as is to a non-Pi `cli` (for example `gemini-4-hydrogen-high` for `agy`); not checked against Pi's catalog |
 | `thinking`    | string  | Optional Pi thinking default (`off` through `max`); omit to inherit the parent                                                                                                                                                                                                                                 |
 | `tools`       | string  | Comma-separated **native pi tools only**: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`                                                                                                                                                                             |
 | `skills`      | string  | Comma-separated skill names to auto-load                                                                                                                                                                                                                                    |

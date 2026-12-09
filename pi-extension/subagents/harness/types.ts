@@ -26,6 +26,8 @@ export interface AgentDefinition {
   systemPromptMode?: string;
   interactive?: boolean;
   cli?: string;
+  /** CLI-native model id for non-Pi harnesses (frontmatter `cli-model`), not validated against Pi's catalog. */
+  cliModel?: string;
   commandTemplate?: string;
   body?: string;
   disableModelInvocation?: boolean;
@@ -45,6 +47,8 @@ export interface SubagentLaunchContext {
   localAgentDir?: string;
   effectiveAutoExit: boolean;
   effectiveInteractive: boolean;
+  /** behavior.closeOnDone: false keeps the pane open after completion (subagent_done close:false). */
+  closeOnDone?: boolean;
   inheritsConversationContext: boolean;
   taskDelivery: "direct" | "artifact";
   denySet?: Set<string>;
@@ -66,6 +70,8 @@ export interface BuiltHarnessCommand {
   sessionFile?: string;
   launchScriptPreamble?: string[];
   cli: string;
+  /** Model label for the status widget when the CLI does not run a Pi catalog model. */
+  displayModel?: string;
 }
 
 export interface SubagentResultContext {

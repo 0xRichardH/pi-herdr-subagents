@@ -1,12 +1,26 @@
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { CliDefaults } from "./cli-routing.ts";
 import { parseModelConfig, type ModelConfig } from "./model-config.ts";
 import { parseStatusConfig, type StatusConfig } from "./status.ts";
 
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const DEFAULT_CONFIG_PATH = join(PACKAGE_ROOT, "config.json");
 const CONFIG_EXAMPLE_PATH = join(PACKAGE_ROOT, "config.json.example");
+
+/**
+ * User-level config, read before the package's own config.json so settings
+ * survive package reinstalls and can live in dotfiles.
+ * PI_HERDR_SUBAGENTS_CONFIG overrides the path; set it empty to skip the user file.
+ */
+export function getUserConfigPath(): string | null {
+  const override = process.env.PI_HERDR_SUBAGENTS_CONFIG;
+  if (override !== undefined) return override.trim() || null;
+  const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+  return join(agentDir, "pi-herdr-subagents.json");
+}
 
 export interface EnvironmentConfig {
   allowOutsideHerdr: boolean;
@@ -22,6 +36,7 @@ export interface SubagentConfig {
   models: ModelConfig;
   environment: EnvironmentConfig;
   behavior: BehaviorConfig;
+  defaults: CliDefaults;
 }
 
 const DEFAULT_ENVIRONMENT: EnvironmentConfig = { allowOutsideHerdr: false };
@@ -77,7 +92,34 @@ function parseBehaviorConfig(raw: unknown, source: string): BehaviorConfig {
   };
 }
 
-function parseSubagentConfig(raw: unknown, source = "config.json"): SubagentConfig {
+export function parseDefaultsConfig(raw: unknown, source: string): CliDefaults {
+  if (raw == null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Invalid subagent config in ${source}: defaults must be an object`);
+  }
+  const value = raw as Record<string, unknown>;
+  const unsupported = Object.keys(value).filter((key) => key !== "cli" && key !== "cliModel");
+  if (unsupported.length > 0) {
+    throw new Error(
+      `Invalid subagent config in ${source}: defaults has unsupported key(s): ${unsupported.join(", ")}`,
+    );
+  }
+  const result: CliDefaults = {};
+  for (const key of ["cli", "cliModel"] as const) {
+    const field = value[key];
+    if (field == null) continue;
+    if (typeof field !== "string" || field.trim() === "") {
+      throw new Error(`Invalid subagent config in ${source}: defaults.${key} must be a non-empty string`);
+    }
+    result[key] = field.trim();
+  }
+  if (result.cliModel && !result.cli) {
+    throw new Error(`Invalid subagent config in ${source}: defaults.cliModel requires defaults.cli`);
+  }
+  return result;
+}
+
+export function parseSubagentConfig(raw: unknown, source = "config.json"): SubagentConfig {
   if (raw == null || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error(`Invalid subagent config in ${source}: root must be an object`);
   }
@@ -87,15 +129,22 @@ function parseSubagentConfig(raw: unknown, source = "config.json"): SubagentConf
     models: parseModelConfig(config, source),
     environment: parseEnvironmentConfig(config.environment, source),
     behavior: parseBehaviorConfig(config.behavior, source),
+    defaults: parseDefaultsConfig(config.defaults, source),
   };
 }
 
-function readConfigSource(configPath: string, examplePath: string): { sourcePath: string; raw: string } {
-  try {
-    return { sourcePath: configPath, raw: readFileSync(configPath, "utf8") };
-  } catch (error) {
-    const errno = error as NodeJS.ErrnoException;
-    if (errno.code !== "ENOENT") throw error;
+export function readConfigSource(
+  configPath: string,
+  examplePath: string,
+  userPath: string | null = getUserConfigPath(),
+): { sourcePath: string; raw: string } {
+  for (const path of userPath ? [userPath, configPath] : [configPath]) {
+    try {
+      return { sourcePath: path, raw: readFileSync(path, "utf8") };
+    } catch (error) {
+      const errno = error as NodeJS.ErrnoException;
+      if (errno.code !== "ENOENT") throw error;
+    }
   }
 
   try {

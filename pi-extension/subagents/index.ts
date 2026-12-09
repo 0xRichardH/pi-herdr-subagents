@@ -43,6 +43,7 @@ import {
 } from "./harness/index.ts";
 import { resolveModelDefault, type ModelConfig } from "./model-config.ts";
 import { getSubagentConfig } from "./config.ts";
+import { describeDefaultRouting, resolveCliRouting } from "./cli-routing.ts";
 import {
   piDenyToolsAssignment,
   type PiToolPolicy,
@@ -113,7 +114,7 @@ const RUNTIME_KEY = Symbol.for("pi-subagents/runtime");
 const subagentRoutingGuidelines = [
   "Choose the named agent whose description most closely matches the task; do not use one agent as a generic default.",
   "Omit model and thinking when invoking a named agent so its configured defaults apply. Passing either field is an explicit one-off override and takes precedence over agent frontmatter.",
-  "For a bare spawn, omit model and thinking to inherit the parent runtime.",
+  describeDefaultRouting(getSubagentConfig().defaults),
   "When an intentional runtime override is necessary, prefer changing thinking before changing models: minimal/low for bounded mechanical work, medium for ordinary implementation or review, and high+ for architecture, concurrency, security, or hard diagnosis.",
   "When overriding a subagent model, use an exact authenticated provider/model-id from the live catalog below. Do not invent aliases or fuzzy names.",
 ];
@@ -192,6 +193,7 @@ interface AgentDefaults {
   sessionMode?: SubagentSessionMode;
   cwd?: string;
   cli?: string;
+  cliModel?: string;
   commandTemplate?: string;
   body?: string;
   disableModelInvocation?: boolean;
@@ -316,6 +318,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     sessionMode: parseSessionMode(getFrontmatterValue(frontmatter, "session-mode")),
     cwd: getFrontmatterValue(frontmatter, "cwd"),
     cli: getFrontmatterValue(frontmatter, "cli"),
+    cliModel: getFrontmatterValue(frontmatter, "cli-model"),
     commandTemplate:
       getFrontmatterValue(frontmatter, "command") ??
       getFrontmatterValue(frontmatter, "command-template"),
@@ -366,8 +369,16 @@ function buildAvailableAgentCatalog(
 
   for (const agent of visible) {
     const effectiveModel = resolveModelDefault(agent.name, agent.model, modelConfig);
+    const routing = resolveCliRouting({
+      agentCli: agent.cli,
+      agentCliModel: agent.cliModel,
+      explicitPiModel: effectiveModel,
+      inheritsConversationContext: agent.sessionMode === "fork",
+      defaults: getSubagentConfig().defaults,
+    });
     const defaults = [
-      effectiveModel ? `model ${effectiveModel}` : undefined,
+      routing.cli !== "pi" ? `cli ${routing.cli}${routing.cliModel ? ` ${routing.cliModel}` : ""}` : undefined,
+      routing.cli === "pi" && effectiveModel ? `model ${effectiveModel}` : undefined,
       agent.thinking ? `thinking ${agent.thinking}` : undefined,
     ].filter(Boolean);
     const runtime = defaults.length > 0 ? `; defaults: ${defaults.join(", ")}` : "";
@@ -584,6 +595,8 @@ interface RunningSubagent {
   };
   abortController?: AbortController;
   cli?: string;
+  /** Widget model label for CLIs that do not run a Pi catalog model. */
+  displayModel?: string;
   sentinelFile?: string;
   /**
    * Optional legacy status snapshot retained only for hydrating pre-lifecycle
@@ -778,9 +791,11 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
     const elapsed = formatElapsedMMSS(agent.startTime, projection.runtimeEndedAt ?? now);
     const agentTag = agent.agent ? ` (${agent.agent})` : "";
     const left = ` ${elapsed}  ${agent.name}${agentTag} `;
-    const runtimeTag = agent.runtimePlan
-      ? `${agent.runtimePlan.modelId}|${agent.runtimePlan.thinking} · `
-      : "";
+    const runtimeTag = agent.displayModel
+      ? `${agent.displayModel} · `
+      : agent.runtimePlan
+        ? `${agent.runtimePlan.modelId}|${agent.runtimePlan.thinking} · `
+        : "";
     const right = config.status.enabled
       ? ` ${runtimeTag}${formatLifecycleWidgetLabel(projection, now).trim()} `
       : agent.cli && agent.cli !== "pi"
@@ -1144,7 +1159,18 @@ async function launchSubagent(
 
   const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs);
   const targetCwdForSession = effectiveCwd ?? ctx.cwd;
-  const cliId = agentDefs?.cli ?? "pi";
+  const launchBehavior = resolveLaunchBehavior(params, agentDefs);
+  const routing = resolveCliRouting({
+    agentCli: agentDefs?.cli,
+    agentCliModel: agentDefs?.cliModel,
+    explicitPiModel: params.model ?? resolveModelDefault(params.agent, agentDefs?.model, config.models),
+    inheritsConversationContext: launchBehavior.inheritsConversationContext,
+    defaults: config.defaults,
+  });
+  const cliId = routing.cli;
+  const launchAgentDefs = routing.source === "default"
+    ? { ...agentDefs, cli: routing.cli, cliModel: routing.cliModel }
+    : agentDefs;
   const driver = getHarnessDriver(cliId);
   const sessionDir = getSessionDirFor(
     targetCwdForSession,
@@ -1165,8 +1191,6 @@ async function launchSubagent(
   const subagentSessionFile = join(realpathSync(sessionDir), `${timestamp}_${uuid}.jsonl`);
 
   driver.validateRuntimePlan?.(runtimePlan, parentThinking);
-
-  const launchBehavior = resolveLaunchBehavior(params, agentDefs);
 
   if (launchBehavior.seededSessionMode) {
     seedSubagentSessionFile({
@@ -1201,7 +1225,7 @@ async function launchSubagent(
 
   const built = driver.buildCommand({
     params: { ...params, id },
-    agentDefs,
+    agentDefs: launchAgentDefs as Parameters<typeof driver.buildCommand>[0]["agentDefs"],
     runtimePlan,
     effectiveModel,
     effectiveThinking,
@@ -1213,6 +1237,7 @@ async function launchSubagent(
     localAgentDir,
     effectiveAutoExit,
     effectiveInteractive,
+    closeOnDone: config.behavior.closeOnDone,
     inheritsConversationContext,
     taskDelivery: launchBehavior.taskDelivery,
     denySet,
@@ -1256,6 +1281,7 @@ async function launchSubagent(
     sessionFile: built.sessionFile ?? subagentSessionFile,
     launchScriptFile,
     cli: built.cli,
+    displayModel: built.displayModel,
     sentinelFile: built.sentinelFile,
     interactive: effectiveInteractive,
     runtimePlan,
@@ -1656,8 +1682,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             agent: params.agent,
             sessionFile: running.sessionFile,
             launchScriptFile: running.launchScriptFile,
-            model: running.runtimePlan?.model,
-            thinking: running.runtimePlan?.thinking,
+            cli: running.cli,
+            // Non-Pi CLIs run their own model, not the Pi runtime plan (the parent's model).
+            model: running.displayModel ? `${running.cli}/${running.displayModel}` : running.runtimePlan?.model,
+            thinking: running.displayModel ? undefined : running.runtimePlan?.thinking,
             runtimePlan: running.runtimePlan,
             status: "started",
           },

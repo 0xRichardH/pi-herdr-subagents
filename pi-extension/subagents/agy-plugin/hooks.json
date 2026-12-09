@@ -1,0 +1,7 @@
+{
+  "pi-herdr-subagents": {
+    "Stop": [
+      { "type": "command", "command": "./hooks/on-stop.sh", "timeout": 10 }
+    ]
+  }
+}

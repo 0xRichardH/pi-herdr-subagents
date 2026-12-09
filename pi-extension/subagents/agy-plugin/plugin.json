@@ -1,0 +1,5 @@
+{
+  "name": "pi-herdr-subagents",
+  "version": "1.0.0",
+  "description": "Publishes Antigravity CLI turn results to pi-herdr-subagents. Inert unless a Pi subagent launch set PI_AGY_SENTINEL."
+}

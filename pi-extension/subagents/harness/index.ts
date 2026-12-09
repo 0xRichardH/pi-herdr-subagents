@@ -5,4 +5,5 @@ export * from "./drivers/claude.ts";
 export * from "./drivers/opencode.ts";
 export * from "./drivers/codex.ts";
 export * from "./drivers/grok.ts";
+export * from "./drivers/agy.ts";
 export * from "./drivers/generic.ts";
