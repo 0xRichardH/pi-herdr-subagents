@@ -1310,7 +1310,8 @@ async function watchSubagent(
     const result = await waitForCompletion(signal, {
       intervalMs: 1000,
       sessionFile,
-      sentinelFile: running.sentinelFile,
+      // agy's sentinel contains the answer; only its sidecar signals completion.
+      sentinelFile: running.cli === "agy" ? undefined : running.sentinelFile,
       readTerminalTail: () => readPaneAsync(surface, 5),
       inspectPane: async () => inspectPane(surface),
       onPaneInspection: (inspection: PaneInspection, observedAt: number) => {

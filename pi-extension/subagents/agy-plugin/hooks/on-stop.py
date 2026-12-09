@@ -72,6 +72,10 @@ def main():
     if reason not in PUBLISH_REASONS and reason not in FAILURE_REASONS:
         return
 
+    published = sentinel + ".published"
+    if os.path.exists(published):
+        return
+
     conversation = payload.get("conversationId")
     if isinstance(conversation, str) and conversation:
         try:
@@ -94,16 +98,12 @@ def main():
 
     if os.environ.get("PI_AGY_AUTO_EXIT", "1") != "1":
         return
-    # A pane kept open for follow-up keeps chatting; only its first result is
-    # the subagent's answer, so later turns publish nothing.
-    published = sentinel + ".published"
-    if os.path.exists(published):
-        return
-    # Rename last so the watcher never observes a partially written result.
     atomic_write(sentinel, summary)
+    # Record publication before notifying Pi. Kept-open panes don't publish
+    # again when the user chats with them after the first result.
+    atomic_write(published, "")
 
-    # Completion sidecar, the same one Pi children write via subagent_done:
-    # keepOpen leaves the pane open, and failures are reported as failures.
+    # Publish the sidecar last, the same signal Pi writes via subagent_done.
     exit_file = os.environ.get("PI_AGY_EXIT_FILE")
     if exit_file:
         keep_open = os.environ.get("PI_AGY_KEEP_OPEN") == "1"
@@ -114,7 +114,6 @@ def main():
         if keep_open:
             sidecar["keepOpen"] = True
         atomic_write(exit_file, json.dumps(sidecar))
-    atomic_write(published, "")
 
 
 if __name__ == "__main__":
