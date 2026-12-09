@@ -96,6 +96,15 @@ def main():
     except (OSError, UnicodeError) as error:
         print(f"Could not save agy result: {error}", file=sys.stderr)
 
+    # A normal turn can stop while agy background tasks are still running. The
+    # Stop payload's `fullyIdle` is authoritative for that state; publishing now
+    # would complete the Pi subagent before its final reply. Leave the sentinel
+    # unpublished so the Stop after the background work publishes the result.
+    # Failures still publish immediately so the parent is not left waiting, and
+    # non-auto-exit sessions never publish from this hook anyway.
+    if reason in PUBLISH_REASONS and payload.get("fullyIdle") is False:
+        return
+
     if os.environ.get("PI_AGY_AUTO_EXIT", "1") != "1":
         return
     atomic_write(sentinel, summary)

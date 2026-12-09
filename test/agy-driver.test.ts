@@ -390,7 +390,7 @@ describe("agy Stop hook", () => {
 
   it("does not complete on an interrupted (Escape) turn", () => {
     fixture([response("Partial")], ({ sentinel, transcript }) => {
-      runHook(sentinel, stop(transcript, { terminationReason: "USER_CANCELED" }));
+      runHook(sentinel, stop(transcript, { terminationReason: "USER_CANCELED", fullyIdle: false }));
       assert.equal(existsSync(sentinel), false);
     });
   });
@@ -402,9 +402,36 @@ describe("agy Stop hook", () => {
     });
   });
 
+  it("does not complete while agy background tasks are still running", () => {
+    const waiting = "Waiting for the background LongTermTests run (task-63).";
+    fixture([response(waiting)], ({ dir, sentinel, transcript }) => {
+      const exitFile = join(dir, "child.jsonl.exit");
+      runHook(sentinel, stop(transcript, { fullyIdle: false }), "1", { PI_AGY_EXIT_FILE: exitFile });
+      assert.equal(existsSync(sentinel), false);
+      assert.equal(existsSync(`${sentinel}.published`), false);
+      assert.equal(existsSync(exitFile), false);
+      // The interim answer remains available if the user closes the pane by hand.
+      assert.equal(readFileSync(`${sentinel}.last`, "utf8"), waiting);
+    });
+  });
+
+  it("publishes the final answer after the background task finishes", () => {
+    fixture([response("Waiting for the background LongTermTests run (task-63).")], ({ dir, sentinel, transcript }) => {
+      const exitFile = join(dir, "child.jsonl.exit");
+      const env = { PI_AGY_EXIT_FILE: exitFile, PI_AGY_KEEP_OPEN: "1" };
+      runHook(sentinel, stop(transcript, { fullyIdle: false }), "1", env);
+      assert.equal(existsSync(sentinel), false);
+      assert.equal(existsSync(exitFile), false);
+      writeFileSync(transcript, readFileSync(transcript, "utf8") + JSON.stringify(response("Background LongTermTests passed.")) + "\n");
+      runHook(sentinel, stop(transcript, { fullyIdle: true }), "1", env);
+      assert.equal(readFileSync(sentinel, "utf8"), "Background LongTermTests passed.");
+      assert.deepEqual(JSON.parse(readFileSync(exitFile, "utf8")), { type: "done", keepOpen: true });
+    });
+  });
+
   it("publishes failures with the reason so the parent is not left waiting", () => {
     fixture([response("Got halfway")], ({ sentinel, transcript }) => {
-      runHook(sentinel, stop(transcript, { terminationReason: "ERROR", error: "quota exhausted" }));
+      runHook(sentinel, stop(transcript, { terminationReason: "ERROR", error: "quota exhausted", fullyIdle: false }));
       assert.equal(readFileSync(sentinel, "utf8"), "agy stopped (ERROR): quota exhausted\n\nGot halfway");
     });
   });

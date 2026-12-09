@@ -194,11 +194,15 @@ small plugin into `~/.gemini/config/plugins/pi-herdr-subagents/`. agy shares tha
 folder with the Antigravity IDE and app, so the hook does nothing unless the Pi
 launcher set `PI_AGY_SENTINEL`. When a turn ends normally, the hook reads the
 final reply from agy's transcript and publishes it atomically, then writes the
-same completion sidecar `subagent_done` uses. That makes `behavior.closeOnDone`
-work for agy: `false` keeps the agy TUI open for follow-up after the result is
-delivered. Failed turns (`ERROR`, invocation or token limits) are reported as
-failures. Interrupted turns (Escape) do not complete the run. The result
-includes the agy conversation ID; continue it with `agy --conversation <id>`.
+same completion sidecar `subagent_done` uses. A turn that stops while agy
+background tasks are still running is not completion: the hook waits for the
+later Stop when agy reports `fullyIdle`, so the interim "waiting" reply is not
+delivered as the subagent result. That makes `behavior.closeOnDone` work for
+agy: `false` keeps the agy TUI open for follow-up after the result is delivered.
+Failed turns (`ERROR`, invocation or token limits) are reported as failures even
+with background work pending. Interrupted turns (Escape) do not complete the
+run. The result includes the agy conversation ID; continue it with
+`agy --conversation <id>`.
 
 `subagent_interrupt` and `subagent_resume` are not supported for agy yet, and
 Pi's `tools`, `deny-tools` and `spawning` restrictions do not apply: agy runs
