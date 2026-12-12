@@ -145,6 +145,20 @@ function resolveHerdrWorkspaceId(): string {
   throw new Error("Cannot resolve a herdr workspace from HERDR_WORKSPACE_ID, pane current, or workspace list.");
 }
 
+const SUBAGENT_ENV_ARGS = ["--env", "PI_HERDR_SUBAGENT=1"];
+
+function herdrExecNewSurface(args: string[]): string {
+  try {
+    return execFileSync("herdr", args, { encoding: "utf8", stdio: "pipe" });
+  } catch (error) {
+    const failure = error as { status?: number; stdout?: string; stderr?: string };
+    if (failure.status !== 2 || failure.stdout !== "" || failure.stderr?.trim() !== "unknown option: --env") {
+      throw error;
+    }
+    return herdrExec(args.slice(0, -SUBAGENT_ENV_ARGS.length));
+  }
+}
+
 function buildTabCreateArgs(name: string, cwd: string, workspaceId: string): string[] {
   return [
     "tab",
@@ -156,16 +170,13 @@ function buildTabCreateArgs(name: string, cwd: string, workspaceId: string): str
     "--cwd",
     cwd,
     "--no-focus",
-    "--env",
-    "AI_AGENT=pi",
-    "--env",
-    "PI_CODING_AGENT=true",
+    ...SUBAGENT_ENV_ARGS,
   ];
 }
 
 export function createHerdrSurface(name: string, cwd = process.cwd()): string {
   const workspaceId = resolveHerdrWorkspaceId();
-  const output = herdrExec(buildTabCreateArgs(name, cwd, workspaceId));
+  const output = herdrExecNewSurface(buildTabCreateArgs(name, cwd, workspaceId));
   const paneId = extractHerdrRootPaneId(output, "tab create");
   try {
     herdrExec(["pane", "rename", paneId, name]);
@@ -189,10 +200,7 @@ function buildPaneSplitArgs(
     "--no-focus",
     "--cwd",
     cwd,
-    "--env",
-    "AI_AGENT=pi",
-    "--env",
-    "PI_CODING_AGENT=true",
+    ...SUBAGENT_ENV_ARGS,
   ];
 }
 
@@ -202,7 +210,7 @@ export function createHerdrSurfaceSplit(
   parentPaneId: string,
   cwd = process.cwd(),
 ): string {
-  const output = herdrExec(buildPaneSplitArgs(parentPaneId, direction, cwd));
+  const output = herdrExecNewSurface(buildPaneSplitArgs(parentPaneId, direction, cwd));
   const paneId = extractHerdrPaneId(output, "pane split");
   try {
     herdrExec(["pane", "rename", paneId, name]);

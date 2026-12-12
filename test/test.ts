@@ -3079,6 +3079,8 @@ describe("herdr.ts", () => {
         "--cwd",
         "/repo",
         "--no-focus",
+        "--env",
+        "PI_HERDR_SUBAGENT=1",
       ]);
     });
 
@@ -3225,6 +3227,8 @@ describe("subagent surface layout", () => {
         "--no-focus",
         "--cwd",
         "/repo",
+        "--env",
+        "PI_HERDR_SUBAGENT=1",
       ]);
     });
 
@@ -3238,6 +3242,8 @@ describe("subagent surface layout", () => {
         "--no-focus",
         "--cwd",
         "/repo",
+        "--env",
+        "PI_HERDR_SUBAGENT=1",
       ]);
     });
   });
