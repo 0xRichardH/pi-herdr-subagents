@@ -58,5 +58,5 @@ export function readPiToolPolicy(sessionPath: string): PiToolPolicy {
     throw new Error(`Invalid or unsupported Pi tool policy for ${sessionPath}. Spawn a new helper with the intended restrictions.`);
   }
   const agent = typeof record.agent === "string" && record.agent.trim() ? record.agent.trim() : undefined;
-  return agent ? { denyTools, toolAllowlist, agent } : { denyTools, toolAllowlist };
+  return { denyTools, toolAllowlist, ...(agent ? { agent } : {}) };
 }
