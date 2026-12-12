@@ -32,35 +32,31 @@ export class GenericHarnessDriver implements HarnessDriver {
       effectiveCwd,
       shellQuote,
       inheritsConversationContext,
-      roleBlock,
       modeHint,
       summaryInstruction,
     } = context;
 
     const fullTask = inheritsConversationContext
       ? params.task
-      : `${roleBlock ?? ""}\n\n${modeHint ?? ""}\n\n${params.task}\n\n${summaryInstruction ?? ""}`;
+      : `${modeHint ?? ""}\n\n${params.task}\n\n${summaryInstruction ?? ""}`;
 
     const template = agentDefs?.commandTemplate;
     let commandBody: string;
 
     if (template) {
-      // Replace template variables. Replacement values are passed via a
-      // replacer function (not a string) so that "$$", "$&", etc. in
-      // untrusted task/model/cwd text are inserted literally instead of
-      // being interpreted as String.replace() special patterns.
-      const quotedModel = effectiveModel ? shellQuote(effectiveModel) : "";
-      const quotedTask = shellQuote(fullTask);
-      const quotedCwd = effectiveCwd ? shellQuote(effectiveCwd) : ".";
-      const quotedName = shellQuote(params.name);
-      const quotedId = shellQuote(params.id);
-      commandBody = template
-        .replace(/\{model\}/g, () => quotedModel)
-        .replace(/\{task\}/g, () => quotedTask)
-        .replace(/\{prompt\}/g, () => quotedTask)
-        .replace(/\{cwd\}/g, () => quotedCwd)
-        .replace(/\{name\}/g, () => quotedName)
-        .replace(/\{id\}/g, () => quotedId);
+      const identity = resolveLaunchIdentity(context);
+      const includeRole = identity && (!inheritsConversationContext || params.systemPrompt?.trim());
+      const role = inheritsConversationContext ? identity : context.roleBlock || identity;
+      const task = shellQuote(includeRole ? `${role}\n\n${fullTask}` : fullTask);
+      const values: Record<string, string> = {
+        model: effectiveModel ? shellQuote(effectiveModel) : "",
+        task,
+        prompt: task,
+        cwd: effectiveCwd ? shellQuote(effectiveCwd) : ".",
+        name: shellQuote(params.name),
+        id: shellQuote(params.id),
+      };
+      commandBody = template.replace(/\{(model|task|prompt|cwd|name|id)\}/g, (_, key) => values[key]);
     } else {
       const binary = this.id === "generic" ? (agentDefs?.cli ?? "subagent") : this.id;
       const cmdParts: string[] = [binary];

@@ -103,7 +103,8 @@ export class PiHarnessDriver implements HarnessDriver {
       parts.push("--thinking", shellQuote(effectiveThinking));
     }
 
-    if (identityInSystemPrompt && identity) {
+    const directPrompt = taskDelivery === "direct" && params.systemPrompt?.trim();
+    if (identity && (identityInSystemPrompt || directPrompt)) {
       const flag = systemPromptMode === "replace" ? "--system-prompt" : "--append-system-prompt";
       const spTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       const spSafeName = params.name
@@ -112,7 +113,7 @@ export class PiHarnessDriver implements HarnessDriver {
         .replace(/\s+/g, "-")
         .replace(/-+/g, "-")
         .replace(/^-|-$/g, "");
-      const syspromptPath = join(artifactDir, `context/${spSafeName || "subagent"}-sysprompt-${spTimestamp}.md`);
+      const syspromptPath = join(artifactDir, `context/${spSafeName || "subagent"}-sysprompt-${spTimestamp}-${params.id}.md`);
       mkdirSync(dirname(syspromptPath), { recursive: true });
       writeFileSync(syspromptPath, identity, "utf8");
       parts.push(flag, shellQuote(syspromptPath));
