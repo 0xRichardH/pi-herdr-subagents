@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -12,8 +12,10 @@ import {
   CodexHarnessDriver,
   GrokHarnessDriver,
   GenericHarnessDriver,
+  combineSubagentIdentity,
   type SubagentLaunchContext,
 } from "../pi-extension/subagents/harness/index.ts";
+import { getSubagentActivityFile } from "../pi-extension/subagents/activity.ts";
 import type { ResolvedRuntimePlan } from "../pi-extension/subagents/runtime-routing.ts";
 import type { SubagentResultContext } from "../pi-extension/subagents/harness/types.ts";
 
@@ -417,4 +419,73 @@ describe("Generic Harness Driver & Templates", () => {
     assert.ok(result);
     assert.equal(result.summary, "aider exited with code 1");
   });
+});
+
+function withTempDir(run: (dir: string) => void) {
+  return () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-fix-test-"));
+    try {
+      run(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+}
+
+describe("Pi activity file path", () => {
+  it("tells the child to write where the parent watches", () => {
+    const built = new PiHarnessDriver().buildCommand(createMockLaunchContext());
+    const expected = getSubagentActivityFile("/tmp/artifacts", "abc12345");
+    assert.ok(built.command.includes(`PI_SUBAGENT_ACTIVITY_FILE='${expected}'`), built.command);
+  });
+
+  it("records the agent in the Pi tool policy for resume", () => {
+    const built = new PiHarnessDriver().buildCommand(createMockLaunchContext({
+      params: { id: "abc12345", name: "worker", task: "t", agent: "scout" },
+    }));
+    assert.equal(built.piToolPolicy?.agent, "scout");
+  });
+});
+
+describe("systemPrompt identity", () => {
+  it("combines agent role and systemPrompt, role first", () => {
+    assert.equal(combineSubagentIdentity("Role", "Extra"), "Role\n\nExtra");
+    assert.equal(combineSubagentIdentity("Role", undefined), "Role");
+    assert.equal(combineSubagentIdentity(undefined, "Extra"), "Extra");
+    assert.equal(combineSubagentIdentity("  ", ""), null);
+  });
+
+  it("passes both role and systemPrompt to Claude and generic CLIs", withTempDir((dir) => {
+    const ctx = createMockLaunchContext({
+      artifactDir: dir,
+      runtimePlan: { ...createMockLaunchContext().runtimePlan, thinkingSource: "parent" },
+      agentDefs: { name: "reviewer", body: "You review code." },
+      params: { id: "abc12345", name: "worker", task: "t", systemPrompt: "Focus on tests." },
+    });
+    for (const driver of [new ClaudeHarnessDriver(), new GenericHarnessDriver("aider")]) {
+      const command = driver.buildCommand(ctx).command;
+      assert.ok(command.includes("'You review code.\n\nFocus on tests.'"), `${driver.id}: ${command}`);
+    }
+  }));
+
+  it("prefers the identity the orchestrator resolved", withTempDir((dir) => {
+    const command = new ClaudeHarnessDriver().buildCommand(createMockLaunchContext({
+      artifactDir: dir,
+      identity: "Resolved identity",
+      agentDefs: { name: "reviewer", body: "Ignored body" },
+    })).command;
+    assert.ok(command.includes("--append-system-prompt 'Resolved identity'"), command);
+    assert.ok(!command.includes("Ignored body"));
+  }));
+});
+
+describe("Claude completion sentinel", () => {
+  it("lives in a private artifact folder, not shared /tmp", withTempDir((dir) => {
+    const built = new ClaudeHarnessDriver().buildCommand(createMockLaunchContext({ artifactDir: dir }));
+    const expected = join(dir, "claude-sentinels", "abc12345-done");
+    assert.equal(built.sentinelFile, expected);
+    assert.ok(built.command.includes(`PI_CLAUDE_SENTINEL='${expected}'`));
+    assert.ok(!built.command.includes("/tmp/pi-claude-"));
+    assert.equal(statSync(join(dir, "claude-sentinels")).mode & 0o777, 0o700);
+  }));
 });

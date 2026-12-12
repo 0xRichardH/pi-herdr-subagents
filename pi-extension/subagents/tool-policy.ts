@@ -5,6 +5,8 @@ const VERSION = 2;
 export interface PiToolPolicy {
   denyTools: string[];
   toolAllowlist: string | null;
+  /** Named agent the session was spawned as; restored on resume. Optional for older records. */
+  agent?: string;
 }
 
 function validToolName(value: unknown): value is string {
@@ -31,7 +33,13 @@ export function writePiToolPolicy(sessionPath: string, policy: PiToolPolicy): vo
 
 export function readPiToolPolicy(sessionPath: string): PiToolPolicy {
   const recordPath = `${sessionPath}.tool-policy.json`;
-  let record: { version?: unknown; sessionPath?: unknown; denyTools?: unknown; toolAllowlist?: unknown } | null;
+  let record: {
+    version?: unknown;
+    sessionPath?: unknown;
+    denyTools?: unknown;
+    toolAllowlist?: unknown;
+    agent?: unknown;
+  } | null;
   try {
     record = JSON.parse(readFileSync(recordPath, "utf8"));
   } catch (error) {
@@ -49,5 +57,6 @@ export function readPiToolPolicy(sessionPath: string): PiToolPolicy {
     || (toolAllowlist !== null && (typeof toolAllowlist !== "string" || !toolAllowlist.split(",").every(validToolName)))) {
     throw new Error(`Invalid or unsupported Pi tool policy for ${sessionPath}. Spawn a new helper with the intended restrictions.`);
   }
-  return { denyTools, toolAllowlist };
+  const agent = typeof record.agent === "string" && record.agent.trim() ? record.agent.trim() : undefined;
+  return { denyTools, toolAllowlist, ...(agent ? { agent } : {}) };
 }

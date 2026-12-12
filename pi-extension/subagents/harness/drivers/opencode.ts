@@ -1,3 +1,4 @@
+import { resolveLaunchIdentity } from "../identity.ts";
 import type {
   HarnessDriver,
   SubagentLaunchContext,
@@ -21,19 +22,17 @@ export class OpenCodeHarnessDriver implements HarnessDriver {
   buildCommand(context: SubagentLaunchContext): BuiltHarnessCommand {
     const {
       params,
-      agentDefs,
       effectiveModel,
       effectiveCwd,
       shellQuote,
       inheritsConversationContext,
-      roleBlock,
       modeHint,
       summaryInstruction,
     } = context;
 
     const fullTask = inheritsConversationContext
       ? params.task
-      : `${roleBlock ?? ""}\n\n${modeHint ?? ""}\n\n${params.task}\n\n${summaryInstruction ?? ""}`;
+      : `${modeHint ?? ""}\n\n${params.task}\n\n${summaryInstruction ?? ""}`;
 
     const cmdParts: string[] = ["opencode", "run"];
 
@@ -41,7 +40,7 @@ export class OpenCodeHarnessDriver implements HarnessDriver {
       cmdParts.push("--model", shellQuote(effectiveModel));
     }
 
-    const sp = params.systemPrompt ?? agentDefs?.body;
+    const sp = resolveLaunchIdentity(context);
     if (sp) {
       cmdParts.push("--system-prompt", shellQuote(sp));
     }

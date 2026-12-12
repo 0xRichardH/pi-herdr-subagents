@@ -1,3 +1,4 @@
+import { resolveLaunchIdentity } from "../identity.ts";
 import type {
   HarnessDriver,
   SubagentLaunchContext,
@@ -21,20 +22,18 @@ export class CodexHarnessDriver implements HarnessDriver {
   buildCommand(context: SubagentLaunchContext): BuiltHarnessCommand {
     const {
       params,
-      agentDefs,
       effectiveModel,
       effectiveThinking,
       effectiveCwd,
       shellQuote,
       inheritsConversationContext,
-      roleBlock,
       modeHint,
       summaryInstruction,
     } = context;
 
     const fullTask = inheritsConversationContext
       ? params.task
-      : `${roleBlock ?? ""}\n\n${modeHint ?? ""}\n\n${params.task}\n\n${summaryInstruction ?? ""}`;
+      : `${modeHint ?? ""}\n\n${params.task}\n\n${summaryInstruction ?? ""}`;
 
     const cmdParts: string[] = ["codex"];
 
@@ -46,7 +45,7 @@ export class CodexHarnessDriver implements HarnessDriver {
       cmdParts.push("--reasoning-effort", shellQuote(effectiveThinking));
     }
 
-    const sp = params.systemPrompt ?? agentDefs?.body;
+    const sp = resolveLaunchIdentity(context);
     if (sp) {
       cmdParts.push("--system-prompt", shellQuote(sp));
     }

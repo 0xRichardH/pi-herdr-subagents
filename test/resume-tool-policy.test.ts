@@ -48,6 +48,7 @@ esac
 set -eu
 printf '%s\\n' "\${PI_DENY_TOOLS-}" >> "$POLICY_LOG"
 printf '%s\\n' "$PI_SUBAGENT_SESSION" >> "$POLICY_LOG.sessions"
+printf '%s\\n' "\${PI_SUBAGENT_AGENT-}" >> "$POLICY_LOG.agents"
 allowlist=default
 while [ "$#" -gt 0 ]; do
   if [ "$1" = --tools ]; then allowlist=$2; break; fi
@@ -131,4 +132,9 @@ printf '{"type":"done"}' > "$PI_SUBAGENT_SESSION.exit"
   await assertPolicyError(sessionPath);
   writeFileSync(`${sessionPath}.tool-policy.json`, JSON.stringify({ version: 2, sessionPath, denyTools: [] }));
   await assertPolicyError(sessionPath);
+
+  // Resumes restore the saved agent identity, even after its definition was removed.
+  const agents = readFileSync(`${observed}.agents`, "utf8").split("\n").slice(0, -1);
+  const named = "policy-fixture";
+  assert.deepEqual(agents, [named, named, named, named, named, named, "", "", named]);
 });

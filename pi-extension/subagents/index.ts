@@ -40,6 +40,7 @@ import {
   buildPiSessionArgs,
   buildSubagentToolAllowlist,
   buildPiPromptArgs,
+  combineSubagentIdentity,
 } from "./harness/index.ts";
 import { resolveModelDefault, type ModelConfig } from "./model-config.ts";
 import { getSubagentConfig } from "./config.ts";
@@ -1193,7 +1194,7 @@ async function launchSubagent(
     ? "Your FINAL assistant message should summarize what you accomplished."
     : "Your FINAL assistant message (before calling subagent_done or before the user exits) should summarize what you accomplished.";
   const denySet = childDeniedTools(resolveDenyTools(agentDefs));
-  const identity = agentDefs?.body ?? params.systemPrompt ?? null;
+  const identity = combineSubagentIdentity(agentDefs?.body, params.systemPrompt);
   const systemPromptMode = agentDefs?.systemPromptMode;
   const identityInSystemPrompt = systemPromptMode && identity;
   const roleBlock = identity && !identityInSystemPrompt ? `\n\n${identity}` : "";
@@ -1434,6 +1435,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   // subagents whose watchers survived a reload.
   pi.on("session_start", (_event, ctx) => {
     runtime.latestCtx = ctx;
+    if (config.loadError) {
+      const problem = config.loadError;
+      try {
+        ctx.ui.notify(`${problem}. Subagents are using default settings until it is fixed.`, "warning");
+        config.loadError = undefined;
+      } catch {}
+    }
     runtime.modelCatalog = buildAuthenticatedModelCatalog(
       wrapPiModelRegistry(ctx.modelRegistry),
       24,
@@ -1967,6 +1975,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellQuote(sessionPath)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ID=${shellQuote(id)}`);
         resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellQuote(activityFile)}`);
+        if (policy.agent) {
+          // Restores the self-spawn guard and the child's role label.
+          resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellQuote(policy.agent)}`);
+        }
         if (autoExit) {
           resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
         }
