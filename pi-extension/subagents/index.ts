@@ -1436,11 +1436,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => {
     runtime.latestCtx = ctx;
     if (config.loadError) {
-      // Warn once: config.json was unusable, so defaults are in effect.
       const problem = config.loadError;
-      config.loadError = undefined;
       try {
         ctx.ui.notify(`${problem}. Subagents are using default settings until it is fixed.`, "warning");
+        config.loadError = undefined;
       } catch {}
     }
     runtime.modelCatalog = buildAuthenticatedModelCatalog(
