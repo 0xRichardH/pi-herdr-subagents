@@ -111,6 +111,8 @@ export PI_SUBAGENT_LAYOUT=split        # right-hand split
 
 Subagent tabs and panes are created without stealing keyboard focus. Launch commands target child panes by explicit ID, so focus and command delivery are independent. Note: the `interactive` option controls parent status notifications, not terminal focus.
 
+Herdr TUI sets `PI_HERDR_SUBAGENT=1` before the shell starts in a subagent tab or split, regardless of which CLI runs there. Older versions such as v0.6.10 launch without the marker. Use it as a startup hint only. Any process can set it, and it does not remove inherited credentials.
+
 ## What's Included
 
 ### Extensions
